@@ -1,0 +1,11 @@
+[package]
+name = "messaging_log"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-or-later"
+# Shared logging setup for the messaging daemons: console as before, plus a
+# TRACE-level log file per daemon.
+
+[dependencies]
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

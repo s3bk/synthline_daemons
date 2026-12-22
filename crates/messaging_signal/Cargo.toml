@@ -1,0 +1,38 @@
+[package]
+name = "messaging_signal"
+version.workspace = true
+edition.workspace = true
+# Boundary crate: the ONLY workspace member that links a Signal
+# protocol implementation. presage (like signal-rs before it) is
+# AGPL-3.0-or-later. Everything else in the workspace talks to this
+# binary over a Unix-domain socket, so no other crate acquires the
+# AGPL "network use" clause.
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+messaging_log = { path = "../messaging_log" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+anyhow = { workspace = true }
+futures = { workspace = true }
+messaging_protocol = { path = "../messaging_protocol" }
+# Bounded cache mapping (chat, message_id) -> sender_aci, populated
+# from the inbound receive loop, consulted by SendReaction when
+# target_author is omitted (Signal groups need author-ACI in the
+# reaction protobuf; the recipient couldn't figure it out without
+# either walking history or maintaining this map).
+lru = "0.16"
+sha2 = { workspace = true }
+# Bundles more than two attachments into one archive (see send_media_impl).
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# presage — actively-maintained Rust Signal client, AGPL-3.0-or-later.
+# Used by Whisperfish. Store lives in the neighbouring workspace crate
+# `presage-store-sqlite`; we pull both from the same git rev so they
+# stay in lock-step.
+presage = { git = "https://github.com/s3bk/presage.git", branch = "avatar-upload" }
+presage-store-sqlite = { git = "https://github.com/s3bk/presage.git", branch = "avatar-upload" }

@@ -1,0 +1,32 @@
+[package]
+name = "messaging_telegram_user"
+version.workspace = true
+edition.workspace = true
+# grammers-client is MIT/Apache; this crate is the MTProto user-flavor
+# daemon (SMS-code registration, optional 2FA). Sits alongside
+# `messaging_telegram_bot` (teloxide, Bot API); operators pick one
+# flavor per instance.
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+messaging_log = { path = "../messaging_log" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+messaging_protocol = { path = "../messaging_protocol" }
+# Pure-Rust MTProto client, actively maintained by @Lonami. Handles
+# session storage, SRP-2FA, prekey/DH bootstrap, and the update loop.
+# Pinned to git main because published 0.10.0 has an upstream dep
+# break (grammers-crypto 0.10 vs glass_pumpkin/num-bigint version
+# skew — safe_prime::check signature changed to Result<bool>);
+# main HEAD has the fix landed.
+grammers-client = { git = "https://github.com/Lonami/grammers.git", branch = "master" }
+# Session storage is our own rusqlite-backed `session::RusqliteSession`
+# (grammers' libsql-based SqliteSession bundles a second SQLite whose
+# symbols collide with libsqlite3-sys when the daemons are linked into
+# one binary), so grammers-session's `sqlite-storage` feature stays off.
+grammers-session = { git = "https://github.com/Lonami/grammers.git", branch = "master", default-features = false }
+rusqlite = { workspace = true, features = ["bundled"] }

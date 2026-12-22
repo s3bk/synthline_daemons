@@ -1,0 +1,23 @@
+[package]
+name = "messaging_daemons"
+version.workspace = true
+edition.workspace = true
+# Multicall binary bundling the three messaging daemons so their shared
+# dependencies (tokio, tls, protobuf, sqlite, tracing, ...) are linked once.
+# Because it links messaging_signal (presage, AGPL-3.0-or-later) the
+# combined binary as a whole is AGPL-3.0-or-later; the other crates in
+# the workspace still only talk to it over a Unix-domain socket.
+# All of them must share ONE SQLite (libsqlite3-sys): that is why
+# messaging_telegram_user keeps its session in rusqlite instead of
+# grammers' libsql storage.
+license = "AGPL-3.0-or-later"
+
+[[bin]]
+name = "synthline-messaging"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+messaging_signal = { path = "../messaging_signal" }
+messaging_telegram_user = { path = "../messaging_telegram_user" }
+messaging_whatsapp = { path = "../messaging_whatsapp" }

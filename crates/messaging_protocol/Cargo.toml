@@ -1,0 +1,18 @@
+[package]
+name = "messaging_protocol"
+version.workspace = true
+edition.workspace = true
+# Wire-protocol types only, no runtime code. Kept in its own crate so
+# it can be depended on by everything that speaks the protocol without
+# dragging in either MIT-only `messaging` runtime shims or AGPL
+# `messaging_signal`.
+license = "MIT"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+postcard = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "fs"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "io-util"] }

@@ -1,0 +1,26 @@
+[package]
+name = "messaging_whatsapp"
+version.workspace = true
+edition.workspace = true
+# whatsapp-rust is MIT-licensed; no copyleft boundary needed here
+# (contrast with messaging_signal, which links AGPL presage).
+license = "MIT"
+
+[dependencies]
+tokio = { workspace = true }
+tracing = { workspace = true }
+# Needs the `tracing-log` feature (on by default) so whatsapp-rust's
+# `log` output is bridged into tracing.
+tracing-subscriber = { workspace = true }
+messaging_log = { path = "../messaging_log" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+messaging_protocol = { path = "../messaging_protocol" }
+# Bounded (chat, message_id) -> (sender, from_me) cache, filled by the
+# inbound path, consulted by SendReaction / SendReceipt when the caller
+# omits the author. Same approach and version as messaging_signal.
+lru = "0.16"
+# Pure-Rust WhatsApp Web client. Tokio WebSocket transport, ureq HTTP
+# client and SQLite store come with its default features. MSRV 1.94.
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev="0dc38af" }

@@ -1,0 +1,5 @@
+# Git dependencies are fetched with the `git` CLI rather than libgit2.
+# Build hosts without libgit2/openssl wiring (and the sandboxed builds) fail to
+# fetch crates from git URLs otherwise. Kept in the repo so every checkout builds.
+[net]
+git-fetch-with-cli = true

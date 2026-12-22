@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+
+members = [
+    "crates/messaging_daemons",
+    "crates/messaging_signal",
+    "crates/messaging_telegram_user",
+    "crates/messaging_whatsapp",
+    "crates/messaging_log",
+    "crates/messaging_protocol",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = "off"
+debug = false
+strip = "debuginfo"
+
+[workspace.dependencies]
+# libsqlite3-sys has `links = "sqlite3"`, so exactly one version can appear
+# in the graph; it must match presage-store-sqlite's (^0.38, see [patch]).
+rusqlite = "0.40"
+serde = { version = "*", features = ["derive"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+tokio = { version = "1", features = ["full"] }
+postcard = { version = "1", features = ["alloc"] }
+sha2 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde_json = "1"
+anyhow = "*"
+futures = "0.3"
+
+# Mirrors presage's [patch]: sqlcipher custom-crypto libsqlite3-sys and
+# sqlx versions that accept it. Needed here because this workspace has its
+# own root; when the crates are consumed from another workspace, that
+# workspace's root patches apply instead.
+[patch.crates-io]
+libsqlite3-sys = { git = "https://github.com/s3bk/rusqlite", rev = "f9b18e6" }
+sqlx = { git = "https://github.com/s3bk/sqlx", rev = "8da37b61" }
+sqlx-core = { git = "https://github.com/s3bk/sqlx", rev = "8da37b61" }
+sqlx-sqlite = { git = "https://github.com/s3bk/sqlx", rev = "8da37b61" }
+sqlx-macros = { git = "https://github.com/s3bk/sqlx", rev = "8da37b61" }
+sqlx-macros-core = { git = "https://github.com/s3bk/sqlx", rev = "8da37b61" }
