@@ -8,6 +8,7 @@ members = [
     "crates/messaging_whatsapp",
     "crates/messaging_log",
     "crates/messaging_protocol",
+    "crates/messaging_python",
 ]
 
 [workspace.package]
