@@ -17,6 +17,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 messaging_protocol = { path = "../messaging_protocol" }
+messaging_queue = { path = "../messaging_queue" }
 # Pure-Rust MTProto client, actively maintained by @Lonami. Handles
 # session storage, SRP-2FA, prekey/DH bootstrap, and the update loop.
 # Pinned to git main because published 0.10.0 has an upstream dep

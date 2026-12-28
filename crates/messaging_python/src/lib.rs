@@ -4,13 +4,20 @@
 //!
 //! ```text
 //! synthline_daemons.Client(socket_path, timeout=30.0)
+//! synthline_daemons.AsyncClient(socket_path, timeout=None)
 //! ```
 //!
-//! `Client` speaks the same Unix-socket, length-prefixed postcard protocol as
+//! Both speak the same Unix-socket, length-prefixed postcard protocol as
 //! the Rust side: requests are encoded with `messaging_protocol::encode_frame`
 //! and replies are matched back to their request id by a reader thread. Pushes
 //! (`chat_push`, `connection_push`) and connection-level errors are queued and
 //! returned by `recv()` / `poll()`.
+//!
+//! `Client` is synchronous (each call blocks with the GIL released).
+//! `AsyncClient` returns an `asyncio.Future` from every request method. The
+//! daemon queues sends per chat, paces them and retries them on rate-limit
+//! errors, so the future of a send resolves when the message actually went
+//! out.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -400,11 +407,122 @@ fn reply_to_py(py: Python<'_>, reply: Reply) -> PyResult<Py<PyAny>> {
     Ok(dict.into_any().unbind())
 }
 
+/// Why a pending request never got its reply.
+enum WaitFailure {
+    Timeout(f64),
+    Closed,
+}
+
+/// Register a request as pending and write its frame to the daemon; the
+/// reply arrives on the returned receiver (the reader thread routes it by
+/// request id).
+fn submit_frame(
+    shared: &Arc<Shared>,
+    id: u64,
+    request: Request,
+) -> Result<mpsc::Receiver<Reply>, String> {
+    let envelope = Envelope { id, payload: request };
+    let bytes = encode_frame(&envelope).map_err(|e| format!("encode request: {e}"))?;
+    let (tx, rx) = mpsc::channel();
+    shared.pending.lock().unwrap().insert(id, tx);
+    let res = {
+        let mut guard = shared.writer.lock().unwrap();
+        match guard.as_mut() {
+            Some(stream) => stream.write_all(&bytes),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "not connected",
+            )),
+        }
+    };
+    if let Err(e) = res {
+        shared.pending.lock().unwrap().remove(&id);
+        return Err(format!("write request: {e}"));
+    }
+    Ok(rx)
+}
+
+/// Wait for the reply to a request already written by [`submit_frame`].
+/// `wait` is the seconds to wait, or None to wait until the daemon answers
+/// or the connection ends. The GIL is released while waiting.
+fn await_reply(
+    py: Python<'_>,
+    shared: &Arc<Shared>,
+    id: u64,
+    rx: mpsc::Receiver<Reply>,
+    wait: Option<f64>,
+) -> PyResult<Reply> {
+    let outcome = py.detach(move || match wait {
+        Some(secs) => rx.recv_timeout(Duration::from_secs_f64(secs)).map_err(|e| match e {
+            RecvTimeoutError::Timeout => WaitFailure::Timeout(secs),
+            RecvTimeoutError::Disconnected => WaitFailure::Closed,
+        }),
+        None => rx.recv().map_err(|_| WaitFailure::Closed),
+    });
+    match outcome {
+        Ok(reply) => Ok(reply),
+        Err(WaitFailure::Timeout(secs)) => {
+            shared.pending.lock().unwrap().remove(&id);
+            Err(DaemonError::new_err(format!(
+                "request timed out after {secs}s"
+            )))
+        }
+        Err(WaitFailure::Closed) => Err(DaemonError::new_err("daemon connection closed")),
+    }
+}
+
+/// Wait for the next queued push, with the GIL released.
+fn wait_event(
+    py: Python<'_>,
+    shared: &Arc<Shared>,
+    timeout: Option<f64>,
+) -> PyResult<Option<Value>> {
+    if let Some(t) = timeout {
+        validate_timeout(t)?;
+    }
+    let shared = shared.clone();
+    let event = py.detach(move || {
+        let deadline = timeout.map(|t| Instant::now() + Duration::from_secs_f64(t));
+        let mut queue = shared.events.lock().unwrap();
+        loop {
+            if let Some(v) = queue.pop_front() {
+                return Some(v);
+            }
+            if !shared.connected.load(Ordering::SeqCst) {
+                return None;
+            }
+            match deadline {
+                None => {
+                    queue = shared.event_cv.wait(queue).unwrap();
+                }
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    let (next, _) = shared
+                        .event_cv
+                        .wait_timeout(queue, deadline - now)
+                        .unwrap();
+                    queue = next;
+                }
+            }
+        }
+    });
+    Ok(event)
+}
+
 /// A client for one messaging daemon's Unix socket.
 ///
 /// Requests are synchronous: each method blocks until the daemon answers (or
 /// `timeout` elapses) while releasing the Python GIL. Unsolicited pushes are
 /// queued; read them with `recv()` or `poll()`.
+///
+/// The daemon paces outbound sends per chat and retries them on rate-limit
+/// errors, so a `send_text` or `send_media` reply (and a successful return)
+/// arrives only once the message actually went out. Give the timeout room
+/// for that when sending a burst. `AsyncClient` is the asyncio form of the
+/// same client.
 #[pyclass(module = "synthline_daemons")]
 struct Client {
     shared: Arc<Shared>,
@@ -438,78 +556,17 @@ impl Client {
             validate_timeout(t)?;
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let envelope = Envelope { id, payload: request };
-        let bytes = encode_frame(&envelope)
-            .map_err(|e| DaemonError::new_err(format!("encode request: {e}")))?;
-        let (tx, rx) = mpsc::channel();
-        self.shared.pending.lock().unwrap().insert(id, tx);
-
         let shared = self.shared.clone();
-        let write_res = py.detach(move || {
-            let mut guard = shared.writer.lock().unwrap();
-            match guard.as_mut() {
-                Some(stream) => stream.write_all(&bytes),
-                None => Err(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "not connected",
-                )),
-            }
-        });
-        if let Err(e) = write_res {
-            self.shared.pending.lock().unwrap().remove(&id);
-            return Err(DaemonError::new_err(format!("write request: {e}")));
-        }
-
+        let shared2 = shared.clone();
+        let rx = py
+            .detach(move || submit_frame(&shared2, id, request))
+            .map_err(DaemonError::new_err)?;
         let wait = timeout.unwrap_or_else(|| *self.timeout.lock().unwrap());
-        let outcome = py.detach(move || rx.recv_timeout(Duration::from_secs_f64(wait)));
-        match outcome {
-            Ok(reply) => Ok(reply),
-            Err(RecvTimeoutError::Timeout) => {
-                self.shared.pending.lock().unwrap().remove(&id);
-                Err(DaemonError::new_err(format!(
-                    "request timed out after {wait}s"
-                )))
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(DaemonError::new_err("daemon connection closed"))
-            }
-        }
+        await_reply(py, &shared, id, rx, Some(wait))
     }
 
     fn recv_event(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Py<PyAny>>> {
-        if let Some(t) = timeout {
-            validate_timeout(t)?;
-        }
-        let shared = self.shared.clone();
-        let event = py.detach(move || {
-            let deadline = timeout.map(|t| Instant::now() + Duration::from_secs_f64(t));
-            let mut queue = shared.events.lock().unwrap();
-            loop {
-                if let Some(v) = queue.pop_front() {
-                    return Some(v);
-                }
-                if !shared.connected.load(Ordering::SeqCst) {
-                    return None;
-                }
-                match deadline {
-                    None => {
-                        queue = shared.event_cv.wait(queue).unwrap();
-                    }
-                    Some(deadline) => {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            return None;
-                        }
-                        let (next, _) = shared
-                            .event_cv
-                            .wait_timeout(queue, deadline - now)
-                            .unwrap();
-                        queue = next;
-                    }
-                }
-            }
-        });
-        match event {
+        match wait_event(py, &self.shared, timeout)? {
             Some(v) => Ok(Some(json_to_py(py, v)?)),
             None => Ok(None),
         }
@@ -872,6 +929,433 @@ impl Client {
     }
 }
 
+// ───────────────────────── asyncio client ─────────────────────────
+
+/// What a reply becomes when its future resolves.
+enum Shape {
+    /// The reply's `result`; an `ok=false` reply raises `DaemonError`.
+    Result,
+    /// The whole reply as a dict; never raises on `ok=false`.
+    Raw,
+    /// One field of `result`, defaulting to an empty list.
+    Field(&'static str),
+}
+
+/// The callable `asyncio` runs on an executor thread for one request already
+/// written to the daemon: waits for the reply, then turns it into the
+/// future's result or exception.
+#[pyclass]
+struct PendingCall {
+    shared: Arc<Shared>,
+    id: u64,
+    rx: Mutex<Option<mpsc::Receiver<Reply>>>,
+    wait: Option<f64>,
+    shape: Shape,
+}
+
+#[pymethods]
+impl PendingCall {
+    fn __call__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let rx = self
+            .rx
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| DaemonError::new_err("pending call already run"))?;
+        let reply = await_reply(py, &self.shared, self.id, rx, self.wait)?;
+        match self.shape {
+            Shape::Result => result_of(py, reply),
+            Shape::Raw => reply_to_py(py, reply),
+            Shape::Field(field) => field_of(py, reply, field),
+        }
+    }
+}
+
+/// The callable `asyncio` runs on an executor thread for `recv()`/`poll()`.
+#[pyclass]
+struct EventWait {
+    shared: Arc<Shared>,
+    timeout: Option<f64>,
+}
+
+#[pymethods]
+impl EventWait {
+    fn __call__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        match wait_event(py, &self.shared, self.timeout)? {
+            Some(v) => Ok(Some(json_to_py(py, v)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The asyncio client for one messaging daemon's Unix socket.
+///
+/// Every request method returns an `asyncio.Future` that resolves with the
+/// reply's result (or raises `DaemonError`) when the daemon answers; await it
+/// or hand it to `asyncio.gather`. The future of `send_text` / `send_media` /
+/// `send_reaction` resolves when the message actually went out: the daemon
+/// queues sends per chat, paces them and retries them on rate-limit errors,
+/// so a burst comes back slower instead of failing.
+///
+/// `timeout` is the seconds any one request waits for its reply. The default
+/// `None` waits until the daemon answers or the connection ends, which is
+/// what a paced send needs; `asyncio.wait_for(fut, n)` times one call.
+#[pyclass(module = "synthline_daemons")]
+struct AsyncClient {
+    client: Py<Client>,
+    timeout: Mutex<Option<f64>>,
+}
+
+impl AsyncClient {
+    fn run_in_executor<'py>(&self, py: Python<'py>, call: Py<PyAny>) -> PyResult<Py<PyAny>> {
+        let asyncio = py.import("asyncio")?;
+        let loop_ = asyncio.call_method0("get_running_loop")?;
+        let fut = loop_.call_method1("run_in_executor", (py.None(), call.into_bound(py)))?;
+        Ok(fut.unbind())
+    }
+
+    /// Write `request` now (on the event-loop thread, so frames leave in the
+    /// order the requests were made) and return a Future for its reply.
+    fn submit(
+        &self,
+        py: Python<'_>,
+        request: Request,
+        timeout: Option<f64>,
+        shape: Shape,
+    ) -> PyResult<Py<PyAny>> {
+        if let Some(t) = timeout {
+            validate_timeout(t)?;
+        }
+        let wait = timeout.or_else(|| *self.timeout.lock().unwrap());
+        let (shared, id) = {
+            let client = self.client.borrow(py);
+            (
+                client.shared.clone(),
+                client.next_id.fetch_add(1, Ordering::SeqCst),
+            )
+        };
+        let shared2 = shared.clone();
+        let rx = py
+            .detach(move || submit_frame(&shared2, id, request))
+            .map_err(DaemonError::new_err)?;
+        let call = Py::new(
+            py,
+            PendingCall {
+                shared,
+                id,
+                rx: Mutex::new(Some(rx)),
+                wait,
+                shape,
+            },
+        )?
+        .into_any();
+        self.run_in_executor(py, call)
+    }
+
+    fn submit_event(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Py<PyAny>> {
+        if let Some(t) = timeout {
+            validate_timeout(t)?;
+        }
+        let shared = self.client.borrow(py).shared.clone();
+        let call = Py::new(py, EventWait { shared, timeout })?.into_any();
+        self.run_in_executor(py, call)
+    }
+}
+
+#[pymethods]
+impl AsyncClient {
+    /// Connect to the daemon listening on the Unix socket at `socket_path`.
+    ///
+    /// `timeout` is the default seconds any one request waits for its reply;
+    /// None (the default) waits until the daemon answers.
+    #[new]
+    #[pyo3(signature = (socket_path, timeout=None))]
+    fn new(py: Python<'_>, socket_path: String, timeout: Option<f64>) -> PyResult<Self> {
+        if let Some(t) = timeout {
+            validate_timeout(t)?;
+        }
+        let client = Client::new(socket_path, timeout.unwrap_or(30.0))?;
+        Ok(Self {
+            client: Py::new(py, client)?,
+            timeout: Mutex::new(timeout),
+        })
+    }
+
+    /// Close the socket and stop the reader thread. A plain call, not a
+    /// future.
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.client.borrow(py).close(py)
+    }
+
+    /// Whether the daemon connection is still open.
+    #[getter]
+    fn connected(&self, py: Python<'_>) -> bool {
+        self.client.borrow(py).connected()
+    }
+
+    #[getter]
+    fn socket_path(&self, py: Python<'_>) -> String {
+        self.client.borrow(py).socket_path()
+    }
+
+    /// Default seconds a request waits for its reply; None waits until it
+    /// arrives.
+    #[getter]
+    fn timeout(&self) -> Option<f64> {
+        *self.timeout.lock().unwrap()
+    }
+
+    #[setter]
+    fn set_timeout(&self, value: Option<f64>) -> PyResult<()> {
+        if let Some(t) = value {
+            validate_timeout(t)?;
+        }
+        *self.timeout.lock().unwrap() = value;
+        Ok(())
+    }
+
+    /// Send a request by protocol name (`"ping"`, `"send_text"`, ...) with a
+    /// dict of its args. The future resolves with the reply's `result` (or
+    /// raises `DaemonError` when the daemon replies `ok=false`).
+    #[pyo3(signature = (name, args=None, timeout=None))]
+    fn call<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        args: Option<Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = build_request(&name, args.as_ref())?;
+        self.submit(py, request, timeout, Shape::Result)
+    }
+
+    /// Like `call()`, but resolves with the whole reply dict
+    /// `{"id", "ok", "error", "result", "chat_push", "connection_push"}`.
+    /// Does not raise on `ok=false`.
+    #[pyo3(signature = (name, args=None, timeout=None))]
+    fn call_raw<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        args: Option<Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = build_request(&name, args.as_ref())?;
+        self.submit(py, request, timeout, Shape::Raw)
+    }
+
+    /// Handshake: resolves with `{"pong": true, "backend": ..., ...}`.
+    fn ping(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.submit(py, Request::Ping, None, Shape::Result)
+    }
+
+    /// Send a text message. The future resolves with `{"message_id": ...}`
+    /// once the message went out.
+    #[pyo3(signature = (chat, text, reply_to=None, mentions=None, mention_spans=None, tokens=None, status=false))]
+    fn send_text<'py>(
+        &self,
+        py: Python<'py>,
+        chat: String,
+        text: String,
+        reply_to: Option<String>,
+        mentions: Option<Vec<String>>,
+        mention_spans: Option<Bound<'py, PyAny>>,
+        tokens: Option<Bound<'py, PyAny>>,
+        status: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let spans = parse_mentions(mention_spans)?;
+        let mention_spans = if spans.is_empty() {
+            spans
+        } else {
+            reposition_placeholders(&text, &spans)
+        };
+        let request = Request::SendText {
+            chat,
+            text,
+            reply_to,
+            mentions: mentions.unwrap_or_default(),
+            mention_spans,
+            tokens: parse_tokens(tokens)?,
+            status,
+        };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    /// Send text and/or attachments. The future resolves once the message
+    /// went out.
+    #[pyo3(signature = (chat, attachments, text=String::new(), reply_to=None, tokens=None))]
+    fn send_media<'py>(
+        &self,
+        py: Python<'py>,
+        chat: String,
+        attachments: Bound<'py, PyAny>,
+        text: String,
+        reply_to: Option<String>,
+        tokens: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let attachments: Vec<Attachment> = serde_json::from_value(py_to_json(&attachments)?)
+            .map_err(|e| PyValueError::new_err(format!("invalid attachments: {e}")))?;
+        let request = Request::SendMedia {
+            chat,
+            text,
+            attachments,
+            reply_to,
+            tokens: parse_tokens(tokens)?,
+        };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    fn edit_text(
+        &self,
+        py: Python<'_>,
+        chat: String,
+        target: String,
+        text: String,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::EditText { chat, target, text };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    fn delete(&self, py: Python<'_>, chat: String, target: String) -> PyResult<Py<PyAny>> {
+        let request = Request::Delete { chat, target };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    /// List the groups the daemon's account belongs to (list of dicts).
+    fn list_groups(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.submit(py, Request::ListGroups, None, Shape::Field("groups"))
+    }
+
+    fn create_group(
+        &self,
+        py: Python<'_>,
+        name: String,
+        members: Vec<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::CreateGroup { name, members };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    fn join_group(&self, py: Python<'_>, invite: String) -> PyResult<Py<PyAny>> {
+        let request = Request::JoinGroup { invite };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    fn quit_group(&self, py: Python<'_>, chat: String) -> PyResult<Py<PyAny>> {
+        let request = Request::QuitGroup { chat };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    /// React to a message; the future resolves once the reaction went out.
+    #[pyo3(signature = (chat, target, emoji, target_author=None, remove=false))]
+    fn send_reaction(
+        &self,
+        py: Python<'_>,
+        chat: String,
+        target: String,
+        emoji: String,
+        target_author: Option<String>,
+        remove: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::SendReaction {
+            chat,
+            target,
+            target_author,
+            emoji,
+            remove,
+        };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    /// `kind` is `"delivery"`, `"read"` or `"viewed"`.
+    fn send_receipt(
+        &self,
+        py: Python<'_>,
+        chat: String,
+        kind: String,
+        targets: Vec<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let kind: ReceiptKind = serde_json::from_value(Value::String(kind.clone())).map_err(|_| {
+            PyValueError::new_err(format!(
+                "invalid receipt kind {kind:?} (expected delivery, read or viewed)"
+            ))
+        })?;
+        let request = Request::SendReceipt {
+            chat,
+            kind,
+            targets,
+        };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    /// Set the account's own Signal profile.
+    #[pyo3(signature = (given_name, family_name=None, about=None, emoji=None, avatar=None))]
+    fn set_profile<'py>(
+        &self,
+        py: Python<'py>,
+        given_name: String,
+        family_name: Option<String>,
+        about: Option<String>,
+        emoji: Option<String>,
+        avatar: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::SetProfile {
+            given_name,
+            family_name,
+            about,
+            emoji,
+            avatar: parse_attachment(avatar)?,
+        };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    /// Read the account's own profile as a dict.
+    fn get_profile(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.submit(py, Request::GetProfile, None, Shape::Result)
+    }
+
+    /// List the daemon's server-side user directory (list of dicts).
+    fn list_users(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.submit(py, Request::ListUsers, None, Shape::Field("users"))
+    }
+
+    fn lookup_username(&self, py: Python<'_>, username: String) -> PyResult<Py<PyAny>> {
+        let request = Request::LookupUsername { username };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    #[pyo3(signature = (device_name=None))]
+    fn signal_link(&self, py: Python<'_>, device_name: Option<String>) -> PyResult<Py<PyAny>> {
+        let request = Request::SignalLink { device_name };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    fn submit_captcha(
+        &self,
+        py: Python<'_>,
+        token: String,
+        captcha: String,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::SubmitCaptcha { token, captcha };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    /// Future for the next queued push, as
+    /// `{"type": "chat_push" | "connection_push" | "error" | "disconnected", ...}`.
+    ///
+    /// `timeout=None` waits until an event or disconnect; a number limits the
+    /// wait and resolves with None on timeout.
+    #[pyo3(signature = (timeout=None))]
+    fn recv(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Py<PyAny>> {
+        self.submit_event(py, timeout)
+    }
+
+    /// Future for the next queued event, or None at once if there is none.
+    fn poll(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.submit_event(py, Some(0.0))
+    }
+}
+
 /// Turn `<mention user="ID"/>` tags into U+FFFC placeholders: returns the
 /// rewritten text and the list of mention-span dicts for `send_text()`.
 #[pyfunction]
@@ -888,6 +1372,7 @@ fn synthline_daemons(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MENTION_PLACEHOLDER", MENTION_PLACEHOLDER.to_string())?;
     m.add("DaemonError", m.py().get_type::<DaemonError>())?;
     m.add_class::<Client>()?;
+    m.add_class::<AsyncClient>()?;
     m.add_function(wrap_pyfunction!(extract_mentions, m)?)?;
     Ok(())
 }

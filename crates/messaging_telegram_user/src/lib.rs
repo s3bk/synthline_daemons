@@ -94,6 +94,8 @@ struct Inner {
     last_warm: AtomicU64,
     media_dir: PathBuf,
     push_tx: broadcast::Sender<ChatPush>,
+    /// Pacing and rate-limit retry for outbound sends.
+    queue: messaging_queue::SendQueue,
 }
 type Shared = Arc<Inner>;
 
@@ -644,6 +646,7 @@ pub async fn daemon_main() -> anyhow::Result<()> {
         last_warm: AtomicU64::new(0),
         media_dir: media_dir(),
         push_tx,
+        queue: messaging_queue::SendQueue::from_env(),
     });
 
     // Boot-time rehydrate is opt-in: only if api_id is on env and the
@@ -836,12 +839,20 @@ async fn handle_client(sock: UnixStream, state: StateHandle, sh: Shared) -> anyh
                 break;
             }
         };
-        let mut reply = dispatch(payload, state.clone(), sh.clone()).await;
-        reply.id = id;
-        let bytes = messaging_protocol::encode_frame(&reply)?;
-        if write_tx.send(bytes).is_err() {
-            break;
-        }
+        // One task per request: a queued send (or a rate-limit wait) must
+        // not hold up the requests behind it. Replies carry the request id,
+        // so they may go out in any order.
+        let (state, sh, write_tx) = (state.clone(), sh.clone(), write_tx.clone());
+        tokio::spawn(async move {
+            let mut reply = dispatch(payload, state, sh).await;
+            reply.id = id;
+            match messaging_protocol::encode_frame(&reply) {
+                Ok(bytes) => {
+                    let _ = write_tx.send(bytes);
+                }
+                Err(e) => tracing::warn!(error = %e, id, "telegram_user: reply not encodable"),
+            }
+        });
     }
     Ok(())
 }
@@ -890,7 +901,24 @@ async fn dispatch_registered(req: Request, client: Client, sh: Shared) -> Reply 
             ..
         } => {
             let text = messaging_protocol::TokenUsage::append_to(tokens, text);
-            send_text_impl(&client, &sh, chat, text, reply_to, mentions, mention_spans).await
+            let key = chat.clone();
+            let sh2 = sh.clone();
+            sh.queue
+                .send(&key, move || {
+                    let (client, sh, chat, text, reply_to, mentions, mention_spans) = (
+                        client.clone(),
+                        sh2.clone(),
+                        chat.clone(),
+                        text.clone(),
+                        reply_to.clone(),
+                        mentions.clone(),
+                        mention_spans.clone(),
+                    );
+                    async move {
+                        send_text_impl(&client, &sh, chat, text, reply_to, mentions, mention_spans).await
+                    }
+                })
+                .await
         }
         Request::SendMedia {
             chat,
@@ -899,7 +927,25 @@ async fn dispatch_registered(req: Request, client: Client, sh: Shared) -> Reply 
             reply_to,
             // No `note` on Telegram: the caption is all the receiver sees.
             ..
-        } => send_media_impl(&client, &sh, chat, text, attachments, reply_to).await,
+        } => {
+            let key = chat.clone();
+            let sh2 = sh.clone();
+            sh.queue
+                .send(&key, move || {
+                    let (client, sh, chat, text, attachments, reply_to) = (
+                        client.clone(),
+                        sh2.clone(),
+                        chat.clone(),
+                        text.clone(),
+                        attachments.clone(),
+                        reply_to.clone(),
+                    );
+                    async move {
+                        send_media_impl(&client, &sh, chat, text, attachments, reply_to).await
+                    }
+                })
+                .await
+        }
         Request::EditText { chat, target, text } => {
             edit_text_impl(&client, &sh, chat, target, text).await
         }

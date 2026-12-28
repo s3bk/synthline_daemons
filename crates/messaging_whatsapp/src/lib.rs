@@ -195,6 +195,8 @@ struct Shared {
     account: SqliteStore,
     /// Serialises `recover` (supervisor and `Register` can race).
     recover_lock: tokio::sync::Mutex<()>,
+    /// Pacing and rate-limit retry for outbound sends.
+    queue: messaging_queue::SendQueue,
 }
 
 impl Shared {
@@ -534,6 +536,7 @@ pub async fn daemon_main() -> anyhow::Result<()> {
         deps: deps.clone(),
         account,
         recover_lock: tokio::sync::Mutex::new(()),
+        queue: messaging_queue::SendQueue::from_env(),
     });
 
     tokio::spawn(relink_supervisor(shared.clone(), lost_rx));
@@ -895,17 +898,25 @@ async fn handle_client(
                 break;
             }
         };
-        let mut reply = dispatch(payload, &shared).await;
-        reply.id = id;
-        let bytes = messaging_protocol::encode_frame(&reply)?;
-        if write_tx.send(bytes).is_err() {
-            break;
-        }
+        // One task per request: a queued send (or a rate-limit wait) must
+        // not hold up the requests behind it. Replies carry the request id,
+        // so they may go out in any order.
+        let (shared, write_tx) = (shared.clone(), write_tx.clone());
+        tokio::spawn(async move {
+            let mut reply = dispatch(payload, shared.clone()).await;
+            reply.id = id;
+            match messaging_protocol::encode_frame(&reply) {
+                Ok(bytes) => {
+                    let _ = write_tx.send(bytes);
+                }
+                Err(e) => tracing::warn!(error = %e, id, "whatsapp: reply not encodable"),
+            }
+        });
     }
     Ok(())
 }
 
-async fn dispatch(req: Request, sh: &Shared) -> Reply {
+async fn dispatch(req: Request, sh: SharedHandle) -> Reply {
     match req {
         Request::Ping => reply_ok(serde_json::json!({
             "pong": true,
@@ -926,7 +937,7 @@ async fn dispatch(req: Request, sh: &Shared) -> Reply {
             let RegisterExt::Whatsapp(ext) = ext else {
                 return reply_err("register: expected RegisterExt::Whatsapp; other backends' ext are not for this daemon");
             };
-            register_impl(sh, ext.phone).await
+            register_impl(&sh, ext.phone).await
         }
         Request::RegisterConfirm { .. } => reply_err(
             "register_confirm: WhatsApp pairing has no confirmation code; scan the QR from register, or pass a phone in register for a pair code",
@@ -937,13 +948,28 @@ async fn dispatch(req: Request, sh: &Shared) -> Reply {
 
         Request::SendText { chat, text, mention_spans, tokens, reply_to, .. } => {
             let text = messaging_protocol::TokenUsage::append_to(tokens, text);
-            send_text_impl(&sh.client(), &chat, text, &mention_spans, reply_to.as_deref(), &sh.authors).await
+            let key = chat.clone();
+            let sh2 = sh.clone();
+            sh.queue
+                .send(&key, move || {
+                    let (sh, chat, text, mention_spans, reply_to) = (
+                        sh2.clone(),
+                        chat.clone(),
+                        text.clone(),
+                        mention_spans.clone(),
+                        reply_to.clone(),
+                    );
+                    async move {
+                        send_text_impl(&sh.client(), &chat, text, &mention_spans, reply_to.as_deref(), &sh.authors).await
+                    }
+                })
+                .await
         }
         Request::SendReaction { chat, target, target_author, emoji, remove } => {
             let emoji = if remove { String::new() } else { emoji };
-            send_reaction_impl(sh, &chat, target, target_author, emoji).await
+            send_reaction_impl(&sh, &chat, target, target_author, emoji).await
         }
-        Request::SendReceipt { chat, kind, targets } => send_receipt_impl(sh, &chat, kind, targets).await,
+        Request::SendReceipt { chat, kind, targets } => send_receipt_impl(&sh, &chat, kind, targets).await,
         Request::SetProfile { given_name, family_name, about, avatar, .. } => {
             // `emoji` has no WhatsApp equivalent and is ignored.
             set_profile_impl(&sh.client(), given_name, family_name, about, avatar).await
@@ -958,7 +984,22 @@ async fn dispatch(req: Request, sh: &Shared) -> Reply {
         // the files this was written from; each arm is a one-liner once
         // they are known.
         Request::SendMedia { chat, text, attachments, reply_to, .. } => {
-            send_media_request(&sh.client(), &chat, text, attachments, reply_to.as_deref(), &sh.authors).await
+            let key = chat.clone();
+            let sh2 = sh.clone();
+            sh.queue
+                .send(&key, move || {
+                    let (sh, chat, text, attachments, reply_to) = (
+                        sh2.clone(),
+                        chat.clone(),
+                        text.clone(),
+                        attachments.clone(),
+                        reply_to.clone(),
+                    );
+                    async move {
+                        send_media_request(&sh.client(), &chat, text, attachments, reply_to.as_deref(), &sh.authors).await
+                    }
+                })
+                .await
         }
         Request::EditText { .. } => reply_err("edit_text: request fields not wired (see edit_text_impl)"),
         Request::Delete { .. } => reply_err("delete: request fields not wired (see delete_impl)"),

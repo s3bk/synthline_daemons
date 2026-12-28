@@ -17,6 +17,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 messaging_protocol = { path = "../messaging_protocol" }
+messaging_queue = { path = "../messaging_queue" }
 # Bounded (chat, message_id) -> (sender, from_me) cache, filled by the
 # inbound path, consulted by SendReaction / SendReceipt when the caller
 # omits the author. Same approach and version as messaging_signal.

@@ -20,6 +20,7 @@ uuid = { workspace = true }
 anyhow = { workspace = true }
 futures = { workspace = true }
 messaging_protocol = { path = "../messaging_protocol" }
+messaging_queue = { path = "../messaging_queue" }
 # Bounded cache mapping (chat, message_id) -> sender_aci, populated
 # from the inbound receive loop, consulted by SendReaction when
 # target_author is omitted (Signal groups need author-ACI in the

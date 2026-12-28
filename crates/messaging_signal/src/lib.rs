@@ -366,6 +366,10 @@ async fn run() -> anyhow::Result<()> {
     let listener = UnixListener::bind(&sock_path)?;
     tracing::info!(?sock_path, "messaging_signal listening");
 
+    // Pacing and rate-limit retry for outbound sends, shared by every
+    // client connection of this daemon.
+    let queue = messaging_queue::SendQueue::from_env();
+
     loop {
         let (sock, _addr) = listener.accept().await?;
         let state = state.clone();
@@ -373,8 +377,9 @@ async fn run() -> anyhow::Result<()> {
         let cache = author_cache.clone();
         let backlog = backlog.clone();
         let outbound = outbound.clone();
+        let queue = queue.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = handle_client(sock, state, push_tx, cache, backlog, outbound).await {
+            if let Err(e) = handle_client(sock, state, push_tx, cache, backlog, outbound, queue).await {
                 tracing::warn!(error = %e, "client task ended with error");
             }
         });
@@ -817,6 +822,7 @@ async fn handle_client(
     author_cache: AuthorCache,
     backlog: Backlog,
     outbound: OutboundCache,
+    queue: messaging_queue::SendQueue,
 ) -> anyhow::Result<()> {
     let (read_half, mut write_half) = sock.into_split();
 
@@ -916,16 +922,17 @@ async fn handle_client(
         // dropped websocket being retried) must not hold up the requests
         // behind it, or they all time out on the client. Replies carry the
         // request id, so they may go out in any order.
-        let (state, push_tx, author_cache, write_tx, backlog, outbound) = (
+        let (state, push_tx, author_cache, write_tx, backlog, outbound, queue) = (
             state.clone(),
             push_tx.clone(),
             author_cache.clone(),
             write_tx.clone(),
             backlog.clone(),
             outbound.clone(),
+            queue.clone(),
         );
         tokio::task::spawn_local(async move {
-            let mut reply = dispatch(payload, state, push_tx, author_cache, backlog, outbound).await;
+            let mut reply = dispatch(payload, state, push_tx, author_cache, backlog, outbound, queue).await;
             reply.id = id;
             match messaging_protocol::encode_frame(&reply) {
                 Ok(bytes) => {
@@ -945,6 +952,7 @@ async fn dispatch(
     author_cache: AuthorCache,
     backlog: Backlog,
     outbound: OutboundCache,
+    queue: messaging_queue::SendQueue,
 ) -> Reply {
     match req {
         Request::Ping => reply_ok(serde_json::json!({
@@ -965,7 +973,25 @@ async fn dispatch(
         Request::SendText { chat, text, mention_spans, tokens, reply_to, .. } => match current_manager(&state) {
             Some(mgr) => {
                 let text = messaging_protocol::TokenUsage::append_to(tokens, text);
-                send_text_impl(mgr, chat, text, mention_spans, reply_to, &author_cache, &outbound).await
+                let cache = author_cache.clone();
+                let outbound = outbound.clone();
+                let key = chat.clone();
+                queue
+                    .send(&key, move || {
+                        let (mgr, chat, text, mention_spans, reply_to, cache, outbound) = (
+                            mgr.clone(),
+                            chat.clone(),
+                            text.clone(),
+                            mention_spans.clone(),
+                            reply_to.clone(),
+                            cache.clone(),
+                            outbound.clone(),
+                        );
+                        async move {
+                            send_text_impl(mgr, chat, text, mention_spans, reply_to, &cache, &outbound).await
+                        }
+                    })
+                    .await
             }
             None => reply_err("send_text: signal manager not registered"),
         },
@@ -991,7 +1017,21 @@ async fn dispatch(
                         .get(&(chat.clone(), target.clone()))
                         .cloned()
                 });
-                send_reaction_impl(mgr, chat, target, resolved_author, emoji, remove).await
+                let key = chat.clone();
+                queue
+                    .send(&key, move || {
+                        let (mgr, chat, target, resolved_author, emoji) = (
+                            mgr.clone(),
+                            chat.clone(),
+                            target.clone(),
+                            resolved_author.clone(),
+                            emoji.clone(),
+                        );
+                        async move {
+                            send_reaction_impl(mgr, chat, target, resolved_author, emoji, remove).await
+                        }
+                    })
+                    .await
             }
             None => reply_err("send_reaction: signal manager not registered"),
         },
@@ -1005,7 +1045,25 @@ async fn dispatch(
         },
         Request::SendMedia { chat, text, attachments, reply_to, .. } => match current_manager(&state) {
             Some(mgr) => {
-                send_media_impl(mgr, chat, text, attachments, reply_to, &author_cache, &outbound).await
+                let cache = author_cache.clone();
+                let outbound = outbound.clone();
+                let key = chat.clone();
+                queue
+                    .send(&key, move || {
+                        let (mgr, chat, text, attachments, reply_to, cache, outbound) = (
+                            mgr.clone(),
+                            chat.clone(),
+                            text.clone(),
+                            attachments.clone(),
+                            reply_to.clone(),
+                            cache.clone(),
+                            outbound.clone(),
+                        );
+                        async move {
+                            send_media_impl(mgr, chat, text, attachments, reply_to, &cache, &outbound).await
+                        }
+                    })
+                    .await
             }
             None => reply_err("send_media: signal manager not registered"),
         },

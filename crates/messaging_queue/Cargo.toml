@@ -1,0 +1,14 @@
+[package]
+name = "messaging_queue"
+version.workspace = true
+edition.workspace = true
+# Pacing/retry helper only, no transport code.
+license = "MIT"
+
+[dependencies]
+tokio = { workspace = true }
+tracing = { workspace = true }
+messaging_protocol = { path = "../messaging_protocol" }
+
+[dev-dependencies]
+tokio = { workspace = true }

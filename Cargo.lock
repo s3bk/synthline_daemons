@@ -2720,6 +2720,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "messaging_queue"
+version = "0.1.0"
+dependencies = [
+ "messaging_protocol",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "messaging_signal"
 version = "0.1.0"
 dependencies = [
@@ -2728,6 +2737,7 @@ dependencies = [
  "lru",
  "messaging_log",
  "messaging_protocol",
+ "messaging_queue",
  "presage",
  "presage-store-sqlite",
  "serde",
@@ -2749,6 +2759,7 @@ dependencies = [
  "grammers-session",
  "messaging_log",
  "messaging_protocol",
+ "messaging_queue",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2765,6 +2776,7 @@ dependencies = [
  "lru",
  "messaging_log",
  "messaging_protocol",
+ "messaging_queue",
  "serde",
  "serde_json",
  "tokio",
