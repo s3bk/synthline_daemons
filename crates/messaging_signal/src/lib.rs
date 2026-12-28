@@ -68,11 +68,11 @@ use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
 use presage_store_sqlite::SqliteStore;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
@@ -82,6 +82,10 @@ use uuid::Uuid;
 /// Manager is Clone (internally Arc + a few bytes) per presage; pass
 /// it by clone, no RefCell/Rc wrapping needed.
 type ManagerHandle = Manager<SqliteStore, Registered>;
+
+/// Minimum time between two session resets for the same contact in answer
+/// to a DecryptionErrorMessage (see the `Received::DecryptionError` arm).
+const DECRYPTION_ERROR_RESET_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Daemon-wide registration state. The Manager types are !Send;
 /// state lives behind `Rc<RefCell<>>` shared across every client
@@ -368,6 +372,13 @@ async fn run_receive_loop(
     let mut downloads: FuturesUnordered<LocalBoxFuture<'static, AttachmentDownload>> =
         FuturesUnordered::new();
 
+    // Last time we cleared the session with a contact because a
+    // DecryptionErrorMessage named it, keyed by their ACI. One reset per
+    // contact per cooldown: after a reset, errors for messages sent before
+    // it can still arrive, and must not tear down the fresh session the
+    // next send has already established.
+    let mut decryption_error_resets: HashMap<Uuid, Instant> = HashMap::new();
+
     loop {
         tokio::select! {
             received = stream.next() => {
@@ -643,8 +654,44 @@ async fn run_receive_loop(
                 );
                 let _ = push_tx.send(DaemonPush::Chat(push));
             }
+            Received::DecryptionError(sender_service_id) => {
+                // Someone (one of their devices) could not decrypt a
+                // message we sent, and their client sent a
+                // DecryptionErrorMessage back naming it: our stored
+                // session with that contact is out of step. Drop it so the
+                // next send builds a fresh session from a prekey bundle
+                // instead of failing every send to that device. Signal
+                // Desktop stopped decrypting our group sends this way on
+                // 2026-12-28 because nothing ever reset the session.
+                let sender_aci = sender_service_id.raw_uuid();
+                let now = Instant::now();
+                let due = decryption_error_resets
+                    .get(&sender_aci)
+                    .map(|last| now.duration_since(*last) >= DECRYPTION_ERROR_RESET_COOLDOWN)
+                    .unwrap_or(true);
+                if !due {
+                    tracing::info!(
+                        sender = %sender_aci,
+                        "signal receive_loop: DecryptionErrorMessage within the reset cooldown; session left as is"
+                    );
+                } else {
+                    match manager.clear_sessions(&sender_service_id).await {
+                        Ok(()) => {
+                            decryption_error_resets.insert(sender_aci, now);
+                            tracing::warn!(
+                                sender = %sender_aci,
+                                "signal receive_loop: peer reported a decryption error; cleared the session so the next send re-establishes it"
+                            );
+                        }
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            sender = %sender_aci,
+                            "signal receive_loop: peer reported a decryption error; clearing the session failed"
+                        ),
+                    }
+                }
+            }
             Received::QueueEmpty => tracing::info!("signal: queue sync complete"),
-            _ => {}
                 }
             }
             Some(dl) = downloads.next(), if !downloads.is_empty() => {
