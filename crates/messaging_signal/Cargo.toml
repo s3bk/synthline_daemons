@@ -33,6 +33,9 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # presage — actively-maintained Rust Signal client, AGPL-3.0-or-later.
 # Used by Whisperfish. Store lives in the neighbouring workspace crate
 # `presage-store-sqlite`; we pull both from the same git rev so they
-# stay in lock-step.
-presage = { git = "https://github.com/s3bk/presage.git", branch = "avatar-upload" }
-presage-store-sqlite = { git = "https://github.com/s3bk/presage.git", branch = "avatar-upload" }
+# stay in lock-step. Branch `decryption-error-details` (off avatar-upload
+# a777675) makes Received::DecryptionError carry the failed message's
+# timestamp and device id, so the receive loop can resend that message
+# after clearing the session.
+presage = { git = "https://github.com/s3bk/presage.git", rev = "a4ccc9481168efcae29b08d82726e897d7fdfa76" }
+presage-store-sqlite = { git = "https://github.com/s3bk/presage.git", rev = "a4ccc9481168efcae29b08d82726e897d7fdfa76" }

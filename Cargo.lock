@@ -3442,7 +3442,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 [[package]]
 name = "presage"
 version = "0.8.0-dev"
-source = "git+https://github.com/s3bk/presage.git?branch=avatar-upload#a7776750ea75322e5ac2a4ebfb567f8e892312b0"
+source = "git+https://github.com/s3bk/presage.git?rev=a4ccc9481168efcae29b08d82726e897d7fdfa76#a4ccc9481168efcae29b08d82726e897d7fdfa76"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3469,7 +3469,7 @@ dependencies = [
 [[package]]
 name = "presage-store-sqlite"
 version = "0.8.0-dev"
-source = "git+https://github.com/s3bk/presage.git?branch=avatar-upload#a7776750ea75322e5ac2a4ebfb567f8e892312b0"
+source = "git+https://github.com/s3bk/presage.git?rev=a4ccc9481168efcae29b08d82726e897d7fdfa76#a4ccc9481168efcae29b08d82726e897d7fdfa76"
 dependencies = [
  "async-trait",
  "bytes",

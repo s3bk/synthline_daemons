@@ -87,6 +87,52 @@ type ManagerHandle = Manager<SqliteStore, Registered>;
 /// to a DecryptionErrorMessage (see the `Received::DecryptionError` arm).
 const DECRYPTION_ERROR_RESET_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// One outbound message, kept so that a message a peer's device reported as
+/// undecryptable can be sent again once the session is cleared. Signal
+/// receivers dedupe on the sender's address and the message timestamp, so
+/// the second copy goes out with the SAME timestamp: devices that already
+/// have it drop it, and the device that failed decrypts it on the new
+/// session instead of the user getting nothing.
+#[derive(Clone)]
+struct OutboundSend {
+    /// Millisecond timestamp put on the message; the peer's
+    /// DecryptionErrorMessage names it, and it is the id the agent sees.
+    ts_ms: u64,
+    /// Wire chat id it went to (dashed-UUID DM or 64-hex group master key).
+    chat: String,
+    /// The DataMessage as sent: timestamp set and, for a group, `group_v2`.
+    dm: DataMessage,
+    /// When we sent it, for the age bound below.
+    sent_at: Instant,
+    /// How many times it has been sent again after a decryption error.
+    resends: u32,
+}
+
+/// Bounded ring of recent outbound sends; see `OutboundSend`.
+type OutboundCache = Rc<RefCell<VecDeque<OutboundSend>>>;
+
+/// How many recent outbound sends are kept, and how long a peer's decryption
+/// error can still name one (a retry from a phone that was offline is
+/// minutes late, not hours).
+const OUTBOUND_CACHE_CAP: usize = 64;
+const OUTBOUND_CACHE_AGE: Duration = Duration::from_secs(15 * 60);
+/// Most times one message is sent again for decryption errors. Two covers
+/// an error from two of the peer's devices; past that the peer's client is
+/// broken in some other way and more copies only add noise.
+const MAX_DECRYPTION_ERROR_RESENDS: u32 = 2;
+
+fn new_outbound_cache() -> OutboundCache {
+    Rc::new(RefCell::new(VecDeque::with_capacity(OUTBOUND_CACHE_CAP)))
+}
+
+fn outbound_record(cache: &OutboundCache, entry: OutboundSend) {
+    let mut c = cache.borrow_mut();
+    c.push_back(entry);
+    while c.len() > OUTBOUND_CACHE_CAP {
+        c.pop_front();
+    }
+}
+
 /// Daemon-wide registration state. The Manager types are !Send;
 /// state lives behind `Rc<RefCell<>>` shared across every client
 /// task. Transitions:
@@ -258,6 +304,9 @@ async fn run() -> anyhow::Result<()> {
     // connected (agent restart). Shared by the receive loops and every
     // client connection. See `Backlog`.
     let backlog = new_backlog();
+    // Recent outbound sends, so the receive loop can send one again when a
+    // peer reports it could not decrypt it. See `OutboundSend`.
+    let outbound = new_outbound_cache();
 
     let state: StateHandle = match try_load_registered().await {
         Ok(mgr) => {
@@ -266,6 +315,7 @@ async fn run() -> anyhow::Result<()> {
             let mgr_for_recv = mgr.clone();
             let cache_for_recv = author_cache.clone();
             let backlog_for_recv = backlog.clone();
+            let outbound_for_recv = outbound.clone();
             // Wrap the receive loop in a reconnect retry: Signal's
             // websocket occasionally closes (transient network blips,
             // libsignal tungstenite errors). When `receive_messages()`
@@ -282,6 +332,7 @@ async fn run() -> anyhow::Result<()> {
                         tx.clone(),
                         cache_for_recv.clone(),
                         backlog_for_recv.clone(),
+                        outbound_for_recv.clone(),
                     )
                     .await
                     {
@@ -321,8 +372,9 @@ async fn run() -> anyhow::Result<()> {
         let push_tx = push_tx.clone();
         let cache = author_cache.clone();
         let backlog = backlog.clone();
+        let outbound = outbound.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = handle_client(sock, state, push_tx, cache, backlog).await {
+            if let Err(e) = handle_client(sock, state, push_tx, cache, backlog, outbound).await {
                 tracing::warn!(error = %e, "client task ended with error");
             }
         });
@@ -345,12 +397,13 @@ fn inbound_chat_id(group_v2: Option<&GroupContextV2>, sender: &str) -> String {
     }
 }
 
-#[tracing::instrument(skip(manager, push_tx, author_cache, backlog))]
+#[tracing::instrument(skip(manager, push_tx, author_cache, backlog, outbound))]
 async fn run_receive_loop(
     mut manager: ManagerHandle,
     push_tx: broadcast::Sender<DaemonPush>,
     author_cache: AuthorCache,
     backlog: Backlog,
+    outbound: OutboundCache,
 ) -> anyhow::Result<()> {
     // Snapshot our own ACI used to compute `mentioned` on inbound
     // group messages (BodyRange::MentionAci{,Binary} matching this
@@ -654,15 +707,18 @@ async fn run_receive_loop(
                 );
                 let _ = push_tx.send(DaemonPush::Chat(push));
             }
-            Received::DecryptionError(sender_service_id) => {
+            Received::DecryptionError(err) => {
                 // Someone (one of their devices) could not decrypt a
                 // message we sent, and their client sent a
                 // DecryptionErrorMessage back naming it: our stored
                 // session with that contact is out of step. Drop it so the
                 // next send builds a fresh session from a prekey bundle
-                // instead of failing every send to that device. Signal
-                // Desktop stopped decrypting our group sends this way on
-                // 2026-12-28 because nothing ever reset the session.
+                // instead of failing every send to that device, and then
+                // send the named message again on that fresh session, so it
+                // is not just lost. Signal Desktop stopped decrypting our
+                // group sends this way on 2026-12-28 because nothing ever
+                // reset the session or re-sent the failed message.
+                let sender_service_id = err.sender;
                 let sender_aci = sender_service_id.raw_uuid();
                 let now = Instant::now();
                 let due = decryption_error_resets
@@ -672,6 +728,7 @@ async fn run_receive_loop(
                 if !due {
                     tracing::info!(
                         sender = %sender_aci,
+                        message_id = ?err.timestamp,
                         "signal receive_loop: DecryptionErrorMessage within the reset cooldown; session left as is"
                     );
                 } else {
@@ -680,6 +737,7 @@ async fn run_receive_loop(
                             decryption_error_resets.insert(sender_aci, now);
                             tracing::warn!(
                                 sender = %sender_aci,
+                                message_id = ?err.timestamp,
                                 "signal receive_loop: peer reported a decryption error; cleared the session so the next send re-establishes it"
                             );
                         }
@@ -689,6 +747,14 @@ async fn run_receive_loop(
                             "signal receive_loop: peer reported a decryption error; clearing the session failed"
                         ),
                     }
+                }
+                // A DecryptionErrorMessage names the timestamp of the
+                // message that failed to decrypt; send that message again.
+                // A sealed-sender failure (timestamp None) is an envelope
+                // we could not open at all, not a report about one of ours,
+                // so there is nothing to resend for it.
+                if let Some(ts_ms) = err.timestamp {
+                    resend_named_message(manager.clone(), &outbound, sender_aci, ts_ms).await;
                 }
             }
             Received::QueueEmpty => tracing::info!("signal: queue sync complete"),
@@ -750,6 +816,7 @@ async fn handle_client(
     push_tx: broadcast::Sender<DaemonPush>,
     author_cache: AuthorCache,
     backlog: Backlog,
+    outbound: OutboundCache,
 ) -> anyhow::Result<()> {
     let (read_half, mut write_half) = sock.into_split();
 
@@ -849,15 +916,16 @@ async fn handle_client(
         // dropped websocket being retried) must not hold up the requests
         // behind it, or they all time out on the client. Replies carry the
         // request id, so they may go out in any order.
-        let (state, push_tx, author_cache, write_tx, backlog) = (
+        let (state, push_tx, author_cache, write_tx, backlog, outbound) = (
             state.clone(),
             push_tx.clone(),
             author_cache.clone(),
             write_tx.clone(),
             backlog.clone(),
+            outbound.clone(),
         );
         tokio::task::spawn_local(async move {
-            let mut reply = dispatch(payload, state, push_tx, author_cache, backlog).await;
+            let mut reply = dispatch(payload, state, push_tx, author_cache, backlog, outbound).await;
             reply.id = id;
             match messaging_protocol::encode_frame(&reply) {
                 Ok(bytes) => {
@@ -876,6 +944,7 @@ async fn dispatch(
     push_tx: broadcast::Sender<DaemonPush>,
     author_cache: AuthorCache,
     backlog: Backlog,
+    outbound: OutboundCache,
 ) -> Reply {
     match req {
         Request::Ping => reply_ok(serde_json::json!({
@@ -896,13 +965,14 @@ async fn dispatch(
         Request::SendText { chat, text, mention_spans, tokens, reply_to, .. } => match current_manager(&state) {
             Some(mgr) => {
                 let text = messaging_protocol::TokenUsage::append_to(tokens, text);
-                send_text_impl(mgr, chat, text, mention_spans, reply_to, &author_cache).await
+                send_text_impl(mgr, chat, text, mention_spans, reply_to, &author_cache, &outbound).await
             }
             None => reply_err("send_text: signal manager not registered"),
         },
         Request::Register { identity, ext } => dispatch_register(state, identity, ext).await,
         Request::RegisterConfirm { code, ext } => {
-            dispatch_register_confirm(state, code, ext, push_tx, author_cache, backlog).await
+            dispatch_register_confirm(state, code, ext, push_tx, author_cache, backlog, outbound)
+                .await
         }
         Request::SendReaction {
             chat,
@@ -934,7 +1004,9 @@ async fn dispatch(
             None => reply_err("send_receipt: signal manager not registered"),
         },
         Request::SendMedia { chat, text, attachments, reply_to, .. } => match current_manager(&state) {
-            Some(mgr) => send_media_impl(mgr, chat, text, attachments, reply_to, &author_cache).await,
+            Some(mgr) => {
+                send_media_impl(mgr, chat, text, attachments, reply_to, &author_cache, &outbound).await
+            }
             None => reply_err("send_media: signal manager not registered"),
         },
         Request::EditText { .. } => reply_err("edit_text: presage wiring pending"),
@@ -947,7 +1019,7 @@ async fn dispatch(
         Request::JoinGroup { .. } => reply_err("join_group: presage wiring pending"),
         Request::QuitGroup { .. } => reply_err("quit_group: presage wiring pending"),
         Request::SignalLink { device_name } => {
-            dispatch_signal_link(state, device_name, push_tx, author_cache, backlog).await
+            dispatch_signal_link(state, device_name, push_tx, author_cache, backlog, outbound).await
         }
         Request::LookupUsername { username } => match current_manager(&state) {
             Some(mgr) => lookup_username_impl(mgr, username).await,
@@ -1287,6 +1359,7 @@ async fn dispatch_signal_link(
     push_tx: broadcast::Sender<DaemonPush>,
     author_cache: AuthorCache,
     backlog: Backlog,
+    outbound: OutboundCache,
 ) -> Reply {
     match &*state.borrow() {
         RegState::PendingConfirmation(_) => {
@@ -1322,8 +1395,9 @@ async fn dispatch_signal_link(
                 *state.borrow_mut() = RegState::Registered(registered.clone());
                 let (recv_tx, recv_cache) = (push_tx.clone(), author_cache.clone());
                 let recv_backlog = backlog.clone();
+                let recv_outbound = outbound.clone();
                 tokio::task::spawn_local(async move {
-                    if let Err(e) = run_receive_loop(registered, recv_tx, recv_cache, recv_backlog).await {
+                    if let Err(e) = run_receive_loop(registered, recv_tx, recv_cache, recv_backlog, recv_outbound).await {
                         tracing::warn!(error = %e, "receive loop exited");
                     }
                 });
@@ -1349,6 +1423,7 @@ async fn dispatch_register_confirm(
     push_tx: broadcast::Sender<DaemonPush>,
     author_cache: AuthorCache,
     backlog: Backlog,
+    outbound: OutboundCache,
 ) -> Reply {
     let RegisterConfirmExt::Signal(_) = ext else {
         return reply_err(
@@ -1382,8 +1457,9 @@ async fn dispatch_register_confirm(
     let recv_tx = push_tx.clone();
     let recv_cache = author_cache.clone();
     let recv_backlog = backlog.clone();
+    let recv_outbound = outbound.clone();
     tokio::task::spawn_local(async move {
-        if let Err(e) = run_receive_loop(recv_handle, recv_tx, recv_cache, recv_backlog).await {
+        if let Err(e) = run_receive_loop(recv_handle, recv_tx, recv_cache, recv_backlog, recv_outbound).await {
             tracing::warn!(error = %e, "receive loop exited");
         }
     });
@@ -1629,6 +1705,7 @@ async fn send_text_impl(
     mention_spans: Vec<messaging_protocol::Mention>,
     reply_to: Option<String>,
     author_cache: &AuthorCache,
+    outbound: &OutboundCache,
 ) -> Reply {
     let (text, body_ranges) = signal_body(text, &mention_spans);
     // Receivers drop a body over 2048 bytes (signal-cli: "Body exceeds 2048
@@ -1647,7 +1724,7 @@ async fn send_text_impl(
         quote,
         ..Default::default()
     };
-    let mut reply = send_data_message(manager, chat, dm).await;
+    let mut reply = send_data_message(manager, chat, dm, outbound).await;
     if reply.ok == Some(true)
         && let Some(result) = reply.result.as_mut()
         && let Some(obj) = result.as_object_mut()
@@ -1697,6 +1774,7 @@ async fn send_media_impl(
     attachments: Vec<messaging_protocol::Attachment>,
     reply_to: Option<String>,
     author_cache: &AuthorCache,
+    outbound: &OutboundCache,
 ) -> Reply {
     use presage::libsignal_service::sender::AttachmentSpec;
 
@@ -1771,7 +1849,7 @@ async fn send_media_impl(
             quote: quote.take(),
             ..Default::default()
         };
-        let reply = send_data_message(manager.clone(), chat.clone(), dm).await;
+        let reply = send_data_message(manager.clone(), chat.clone(), dm, outbound).await;
         if reply.ok != Some(true) {
             return reply;
         }
@@ -1949,9 +2027,99 @@ async fn retry_after_ws_drop(error: &str, attempt: &mut u32) -> bool {
     true
 }
 
+/// The message a peer's DecryptionErrorMessage named: send it again on the
+/// session just cleared, with its original timestamp (receivers dedupe on
+/// sender and timestamp, so devices that already have the message ignore
+/// the second copy and the device that failed decrypts the re-encrypted
+/// one). At most `MAX_DECRYPTION_ERROR_RESENDS` times per message.
+async fn resend_named_message(
+    manager: ManagerHandle,
+    outbound: &OutboundCache,
+    sender_aci: Uuid,
+    ts_ms: u64,
+) {
+    let now = Instant::now();
+    let entry = {
+        let mut cache = outbound.borrow_mut();
+        cache.retain(|e| now.duration_since(e.sent_at) < OUTBOUND_CACHE_AGE);
+        let Some(idx) = cache.iter().position(|e| e.ts_ms == ts_ms) else {
+            tracing::info!(
+                sender = %sender_aci,
+                message_id = ts_ms,
+                "signal receive_loop: decryption error names a message that is not in the outbound cache; nothing to resend"
+            );
+            return;
+        };
+        if cache[idx].resends >= MAX_DECRYPTION_ERROR_RESENDS {
+            tracing::warn!(
+                sender = %sender_aci,
+                message_id = ts_ms,
+                resends = cache[idx].resends,
+                "signal receive_loop: decryption error for a message already sent again the most times; not resending"
+            );
+            return;
+        }
+        cache[idx].resends += 1;
+        cache[idx].clone()
+    };
+    tracing::warn!(
+        sender = %sender_aci,
+        chat = %entry.chat,
+        message_id = entry.ts_ms,
+        resends = entry.resends,
+        "signal receive_loop: sending the message again with the same timestamp after the peer's decryption error"
+    );
+    let reply = resend_outbound(manager, &entry).await;
+    if reply.ok == Some(true) {
+        tracing::info!(
+            chat = %entry.chat,
+            message_id = entry.ts_ms,
+            resends = entry.resends,
+            "signal receive_loop: message sent again after the decryption error"
+        );
+    } else {
+        tracing::warn!(
+            chat = %entry.chat,
+            message_id = entry.ts_ms,
+            resends = entry.resends,
+            error = ?reply.error,
+            "signal receive_loop: sending the message again after the decryption error failed"
+        );
+    }
+}
+
+/// Deliver a remembered outbound message a second time, as it went out:
+/// same chat, same DataMessage (timestamp and, for a group, `group_v2`
+/// already set) and the same send timestamp.
+async fn resend_outbound(mut manager: ManagerHandle, entry: &OutboundSend) -> Reply {
+    if let Ok(uuid) = Uuid::parse_str(&entry.chat) {
+        match manager.send_message(ServiceId::Aci(uuid.into()), entry.dm.clone(), entry.ts_ms).await {
+            Ok(_) => reply_ok(serde_json::json!({ "message_id": entry.ts_ms.to_string() })),
+            Err(e) => reply_err(e.to_string()),
+        }
+    } else if let Some(master_key) = parse_group_master_key(&entry.chat) {
+        match manager.send_message_to_group(&master_key, entry.dm.clone(), entry.ts_ms).await {
+            Ok(_) => reply_ok(serde_json::json!({ "message_id": entry.ts_ms.to_string() })),
+            Err(e) => reply_err(format!("send_message_to_group: {e}")),
+        }
+    } else {
+        reply_err(format!(
+            "chat must be a dashed-UUID (DM) or 64-char hex (group master key); got {} chars",
+            entry.chat.len()
+        ))
+    }
+}
+
 /// Deliver `dm` to a DM (dashed-UUID chat) or a group (64-hex master key).
-/// Sets the timestamp, and for groups the `group_v2` context.
-async fn send_data_message(mut manager: ManagerHandle, chat: String, mut dm: DataMessage) -> Reply {
+/// Sets the timestamp, and for groups the `group_v2` context, and records
+/// the message in `outbound` so the receive loop can send it again if a
+/// peer reports it could not decrypt it.
+async fn send_data_message(
+    mut manager: ManagerHandle,
+    chat: String,
+    mut dm: DataMessage,
+    outbound: &OutboundCache,
+) -> Reply {
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1967,6 +2135,16 @@ async fn send_data_message(mut manager: ManagerHandle, chat: String, mut dm: Dat
             match manager.send_message(ServiceId::Aci(uuid.into()), dm.clone(), ts_ms).await {
                 Ok(_) => {
                     tracing::info!(message_id = ts_ms, attempt, "signal: direct message sent");
+                    outbound_record(
+                        outbound,
+                        OutboundSend {
+                            ts_ms,
+                            chat: chat.clone(),
+                            dm: dm.clone(),
+                            sent_at: Instant::now(),
+                            resends: 0,
+                        },
+                    );
                     break reply_ok(serde_json::json!({ "message_id": ts_ms.to_string() }));
                 }
                 Err(e) if retry_after_ws_drop(&e.to_string(), &mut attempt).await => continue,
@@ -1994,6 +2172,16 @@ async fn send_data_message(mut manager: ManagerHandle, chat: String, mut dm: Dat
             match manager.send_message_to_group(&master_key, dm.clone(), ts_ms).await {
                 Ok(_) => {
                     tracing::info!(message_id = ts_ms, attempt, "signal: group message sent");
+                    outbound_record(
+                        outbound,
+                        OutboundSend {
+                            ts_ms,
+                            chat: chat.clone(),
+                            dm: dm.clone(),
+                            sent_at: Instant::now(),
+                            resends: 0,
+                        },
+                    );
                     break reply_ok(serde_json::json!({ "message_id": ts_ms.to_string() }));
                 }
                 Err(e) if retry_after_ws_drop(&e.to_string(), &mut attempt).await => continue,
