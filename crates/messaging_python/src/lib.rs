@@ -832,6 +832,68 @@ impl Client {
         result_of(py, reply)
     }
 
+    /// Create a poll in `chat`; signal only. Returns `{"message_id": "..."}`,
+    /// the poll id a vote quotes as `target`.
+    #[pyo3(signature = (chat, question, options, allow_multiple=false))]
+    fn create_poll(
+        &self,
+        py: Python<'_>,
+        chat: String,
+        question: String,
+        options: Vec<String>,
+        allow_multiple: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::CreatePoll {
+            chat,
+            question,
+            options,
+            allow_multiple,
+        };
+        let reply = self.call_reply(py, request, None)?;
+        result_of(py, reply)
+    }
+
+    /// Vote on a poll; signal only. `options` are 0-based option indexes; an
+    /// empty list clears this voter's vote.
+    #[pyo3(signature = (chat, target, options, target_author=None, vote_count=None))]
+    fn vote_poll(
+        &self,
+        py: Python<'_>,
+        chat: String,
+        target: String,
+        options: Vec<u32>,
+        target_author: Option<String>,
+        vote_count: Option<u32>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::VotePoll {
+            chat,
+            target,
+            target_author,
+            options,
+            vote_count,
+        };
+        let reply = self.call_reply(py, request, None)?;
+        result_of(py, reply)
+    }
+
+    /// End a poll so no further votes land; signal only.
+    #[pyo3(signature = (chat, target, target_author=None))]
+    fn terminate_poll(
+        &self,
+        py: Python<'_>,
+        chat: String,
+        target: String,
+        target_author: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::TerminatePoll {
+            chat,
+            target,
+            target_author,
+        };
+        let reply = self.call_reply(py, request, None)?;
+        result_of(py, reply)
+    }
+
     /// `kind` is `"delivery"`, `"read"` or `"viewed"`.
     fn send_receipt(
         &self,
@@ -1263,6 +1325,64 @@ impl AsyncClient {
             target_author,
             emoji,
             remove,
+        };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    /// Create a poll in `chat`; signal only.
+    #[pyo3(signature = (chat, question, options, allow_multiple=false))]
+    fn create_poll(
+        &self,
+        py: Python<'_>,
+        chat: String,
+        question: String,
+        options: Vec<String>,
+        allow_multiple: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::CreatePoll {
+            chat,
+            question,
+            options,
+            allow_multiple,
+        };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    /// Vote on a poll; signal only. `options` are 0-based option indexes; an
+    /// empty list clears this voter's vote.
+    #[pyo3(signature = (chat, target, options, target_author=None, vote_count=None))]
+    fn vote_poll(
+        &self,
+        py: Python<'_>,
+        chat: String,
+        target: String,
+        options: Vec<u32>,
+        target_author: Option<String>,
+        vote_count: Option<u32>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::VotePoll {
+            chat,
+            target,
+            target_author,
+            options,
+            vote_count,
+        };
+        self.submit(py, request, None, Shape::Result)
+    }
+
+    /// End a poll so no further votes land; signal only.
+    #[pyo3(signature = (chat, target, target_author=None))]
+    fn terminate_poll(
+        &self,
+        py: Python<'_>,
+        chat: String,
+        target: String,
+        target_author: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = Request::TerminatePoll {
+            chat,
+            target,
+            target_author,
         };
         self.submit(py, request, None, Shape::Result)
     }

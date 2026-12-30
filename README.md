@@ -53,9 +53,9 @@ with sd.Client("/path/to/daemon.sock", timeout=30.0) as client:
   `ValueError`.
 - Typed methods cover the common requests: `ping`, `send_text`,
   `send_media`, `edit_text`, `delete`, `list_groups`, `create_group`,
-  `join_group`, `quit_group`, `send_reaction`, `send_receipt`,
-  `set_profile`, `get_profile`, `list_users`, `lookup_username`,
-  `signal_link`, `submit_captcha`.
+  `join_group`, `quit_group`, `send_reaction`, `create_poll`, `vote_poll`,
+  `terminate_poll`, `send_receipt`, `set_profile`, `get_profile`,
+  `list_users`, `lookup_username`, `signal_link`, `submit_captcha`.
 - `recv(timeout=None)` and `poll()` return queued pushes as dicts:
   `{"type": "chat_push" | "connection_push", "kind": "<variant>",
   "data": {...}}`, plus `{"type": "error", "error": "..."}`, and

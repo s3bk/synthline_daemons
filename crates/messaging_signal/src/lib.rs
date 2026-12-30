@@ -321,14 +321,15 @@ fn body_mentions_us(dm: &DataMessage, own_aci: &Uuid, own_aci_hex_no_dashes: &st
 
 /// The readable text a Signal poll becomes for the agent. Signal Desktop
 /// draws a poll card; the agent only ever sees text, so the question, the
-/// numbered options and a trailer naming the poll id (what a vote or a
-/// terminate has to quote as `target`) and whether more than one answer is
-/// allowed are laid out here. Numbering starts at 1 for people while the
-/// option indexes on the wire (and in `VotePoll.options`) stay 0-based.
+/// options and a trailer naming the poll id (what a vote or a terminate has
+/// to quote as `target`) and whether more than one answer is allowed are
+/// laid out here. Each option is labelled with the 0-based index a vote
+/// sends (`[0]`, `[1]`, ...), and a line says so, so a model or a human
+/// never has to convert between what they read and what `VotePoll` takes.
 fn poll_create_text(question: &str, options: &[String], ts_ms: u64, allow_multiple: bool) -> String {
-    let mut out = format!("[Poll] {question}");
+    let mut out = format!("[Poll] {question}\n(options are 0-based: vote by the index in brackets)");
     for (i, opt) in options.iter().enumerate() {
-        out.push_str(&format!("\n{}. {opt}", i + 1));
+        out.push_str(&format!("\n[{i}] {opt}"));
     }
     out.push_str(&format!(
         "\n(poll id: {ts_ms}; allow_multiple: {allow_multiple})"
@@ -2838,7 +2839,7 @@ mod poll_tests {
     }
 
     #[test]
-    fn a_poll_reads_as_question_numbered_options_and_a_trailer() {
+    fn a_poll_reads_as_question_indexed_options_and_a_trailer() {
         let text = poll_create_text(
             "Pizza tonight?",
             &opts(&["pepperoni", "margherita"]),
@@ -2847,7 +2848,8 @@ mod poll_tests {
         );
         assert_eq!(
             text,
-            "[Poll] Pizza tonight?\n1. pepperoni\n2. margherita\n\
+            "[Poll] Pizza tonight?\n(options are 0-based: vote by the index in brackets)\n\
+             [0] pepperoni\n[1] margherita\n\
              (poll id: 1792000000000; allow_multiple: true)"
         );
     }
@@ -2856,11 +2858,12 @@ mod poll_tests {
     fn a_single_choice_poll_says_so() {
         let text = poll_create_text("Day?", &opts(&["mon", "tue", "wed"]), 42, false);
         assert!(text.ends_with("\n(poll id: 42; allow_multiple: false)"));
-        // ten options still number from 1
+        // ten options take their 0-based indexes 0 to 9
         let ten: Vec<String> = (1..=10).map(|n| format!("opt {n}")).collect();
         let text = poll_create_text("q", &ten, 7, true);
-        assert!(text.contains("\n10. opt 10\n(poll id: 7;"));
-        assert!(text.starts_with("[Poll] q\n1. opt 1\n"));
+        assert!(text.contains("\n[9] opt 10\n(poll id: 7;"));
+        assert!(text.contains("\n[0] opt 1\n"));
+        assert!(text.starts_with("[Poll] q\n(options are 0-based: vote by the index in brackets)\n"));
     }
 
     #[test]
