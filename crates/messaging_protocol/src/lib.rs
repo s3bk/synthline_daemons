@@ -53,7 +53,10 @@ mod json_text {
 /// answer a send-time captcha demand instead of only receiving the error text.
 /// 16: `TokenUsage` carries `scope`, so the footer says which memory scope
 /// answered (postcard is not self-describing — a stale daemon desyncs).
-pub const PROTOCOL_VERSION: u32 = 16;
+/// 17: poll requests (`CreatePoll`, `VotePoll`, `TerminatePoll`) and the
+/// `ChatPush::PollVote` inbound push (postcard is not self-describing, so a
+/// stale daemon desyncs).
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// One outbound message attachment. The bytes travel inline in `data`
 /// (nothing is written to disk, so there is no file for another user to
@@ -482,6 +485,58 @@ pub enum Request {
     /// Signal-only so far; the others reply `ok=false` + "not supported".
     /// Appended last: wire index stays stable.
     SubmitCaptcha { token: String, captcha: String },
+
+    /// Signal-only: create a poll in `chat`. `question` must be non-blank
+    /// and at most 200 chars, `options` 2 to 10 entries each non-empty and
+    /// at most 100 chars. `allow_multiple` defaults to false on the wire
+    /// but Signal's own default is multi-choice, so callers that want it
+    /// set it explicitly. Reply `result` carries the poll's message id
+    /// (its sent timestamp in millis) in `{"message_id": "..."}`.
+    ///
+    /// Other backends reply `ok=false` + "not supported".
+    CreatePoll {
+        chat: String,
+        question: String,
+        options: Vec<String>,
+        #[serde(default)]
+        allow_multiple: bool,
+    },
+
+    /// Signal-only: vote on a poll. `target` is the poll's message id, which
+    /// for Signal is the sender timestamp in millis (the same string that
+    /// `CreatePoll` and `ChatPush::Inbound` report). `target_author` is the
+    /// poll creator's ACI, like `SendReaction`: required in a group where
+    /// the creator is not the daemon's own account, optional in a DM (the
+    /// daemon falls back to the chat ACI).
+    ///
+    /// `options` are 0-based option indexes into the poll's option list; an
+    /// empty vec clears this voter's vote. `vote_count` is Signal's
+    /// per-voter sequence number for that poll; the daemon keeps the count
+    /// itself and starts at 1, so this is only an explicit override.
+    ///
+    /// Other backends reply `ok=false` + "not supported".
+    VotePoll {
+        chat: String,
+        target: String,
+        #[serde(default)]
+        target_author: Option<String>,
+        options: Vec<u32>,
+        #[serde(default)]
+        vote_count: Option<u32>,
+    },
+
+    /// Signal-only: end a poll so no further votes land. `target` is the
+    /// poll's message id (sender timestamp millis); `target_author` is the
+    /// poll creator's ACI where the backend wants it (Signal's terminate
+    /// protobuf keys only on the timestamp, so it is optional).
+    ///
+    /// Other backends reply `ok=false` + "not supported".
+    TerminatePoll {
+        chat: String,
+        target: String,
+        #[serde(default)]
+        target_author: Option<String>,
+    },
 }
 
 /// Which receipt flavour to send. Matches Signal's ReceiptMessage.Type
@@ -1117,6 +1172,23 @@ pub enum ChatPush {
         code: String,
         reason: String,
     },
+
+    /// Somebody voted on a poll (or changed or cleared their vote).
+    /// `target` is the poll's message id (Signal: the poll message's sent
+    /// timestamp in millis), `sender` is the wire-form id of the voter and
+    /// `options` are 0-based option indexes; an empty `options` means the
+    /// vote was cleared. Signal-only so far.
+    ///
+    /// Context-only: unlike [`ChatPush::Inbound`] this never starts a turn.
+    /// It updates the poll state a consumer already recorded for `target`.
+    /// Appended last so older variants keep their wire index.
+    PollVote {
+        chat: String,
+        sender: String,
+        target: String,
+        options: Vec<u32>,
+        pub_ts_ms: u64,
+    },
 }
 
 /// Lifecycle events for the daemon connection itself. These are
@@ -1391,6 +1463,71 @@ mod wire_tests {
 
         let none = Reply { id: 4, ok: None, error: Some("e".into()), result: None, chat_push: None, connection_push: None };
         assert_eq!(round_trip(&none).result, None);
+    }
+
+    #[test]
+    fn poll_requests_and_push_round_trip() {
+        // every poll request, with the optional fields both set and unset
+        for req in [
+            Request::CreatePoll {
+                chat: "c".into(),
+                question: "which?".into(),
+                options: vec!["a".into(), "b".into()],
+                allow_multiple: true,
+            },
+            Request::CreatePoll {
+                chat: "c".into(),
+                question: "q".into(),
+                options: vec!["a".into(), "b".into()],
+                allow_multiple: false,
+            },
+            Request::VotePoll {
+                chat: "c".into(),
+                target: "1700000000000".into(),
+                target_author: Some("aci".into()),
+                options: vec![0, 2],
+                vote_count: Some(3),
+            },
+            Request::VotePoll {
+                chat: "c".into(),
+                target: "1700000000000".into(),
+                target_author: None,
+                options: vec![],
+                vote_count: None,
+            },
+            Request::TerminatePoll {
+                chat: "c".into(),
+                target: "1700000000000".into(),
+                target_author: Some("aci".into()),
+            },
+            Request::TerminatePoll {
+                chat: "c".into(),
+                target: "1700000000000".into(),
+                target_author: None,
+            },
+        ] {
+            let env = Envelope { id: 1, payload: req };
+            assert_eq!(format!("{env:?}"), format!("{:?}", round_trip(&env)));
+        }
+
+        // the inbound vote push, carried on a Reply like any other chat push
+        let vote = ChatPush::PollVote {
+            chat: "c".into(),
+            sender: "s".into(),
+            target: "1700000000000".into(),
+            options: vec![1],
+            pub_ts_ms: 9,
+        };
+        let push = Reply {
+            id: 0,
+            ok: None,
+            error: None,
+            result: None,
+            chat_push: Some(vote),
+            connection_push: None,
+        };
+        let back = round_trip(&push);
+        assert_eq!(format!("{:?}", back.chat_push), format!("{:?}", push.chat_push));
     }
 
     #[test]

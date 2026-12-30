@@ -982,6 +982,9 @@ async fn dispatch_registered(req: Request, client: Client, sh: Shared) -> Reply 
         Request::SubmitCaptcha { .. } => {
             reply_err("submit_captcha: only signal has send-time captchas")
         }
+        Request::CreatePoll { .. } => reply_err("create_poll: not supported (signal-only)"),
+        Request::VotePoll { .. } => reply_err("vote_poll: not supported (signal-only)"),
+        Request::TerminatePoll { .. } => reply_err("terminate_poll: not supported (signal-only)"),
     }
 }
 
