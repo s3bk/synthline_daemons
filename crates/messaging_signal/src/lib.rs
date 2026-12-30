@@ -165,6 +165,25 @@ fn new_author_cache() -> AuthorCache {
     )))
 }
 
+/// Per-poll vote sequence numbers, keyed by (chat, poll message id). The
+/// poll message id is its sender timestamp millis, the same string the
+/// wire uses everywhere else. Signal's `PollVote.vote_count` is a per-voter
+/// counter for one poll: it starts at 1 and goes up by one on every vote,
+/// change and clear, so a receiver can tell the newest vote from one that
+/// arrived out of order. We keep the count here because the caller only
+/// names the poll and its options; a poll nobody has voted on yet has no
+/// entry. Bounded like `AuthorCache` so a long-lived daemon with many polls
+/// cannot grow it without limit.
+type PollVoteCounts = Rc<RefCell<LruCache<(String, String), u32>>>;
+
+const POLL_VOTE_COUNTS_CAP: usize = 4096;
+
+fn new_poll_vote_counts() -> PollVoteCounts {
+    Rc::new(RefCell::new(LruCache::new(
+        NonZeroUsize::new(POLL_VOTE_COUNTS_CAP).expect("nonzero"),
+    )))
+}
+
 /// Bounded replay buffer of recent inbound pushes. The broadcast channel
 /// drops anything sent while no client is subscribed, which is exactly the
 /// agent-restart window: with the agent down, daemon-received messages went
@@ -281,6 +300,65 @@ fn signal_mentions(
         .collect()
 }
 
+/// Does this DataMessage carry a body_range naming our own ACI? Both carriers
+/// count: the dashed-UUID string and the 16 raw bytes, as the group mention
+/// check below does. Shared between the normal text path and the poll path so
+/// an @-mention inside a poll question reaches us the same way.
+fn body_mentions_us(dm: &DataMessage, own_aci: &Uuid, own_aci_hex_no_dashes: &str) -> bool {
+    use presage::libsignal_service::proto::body_range;
+    dm.body_ranges.iter().any(|br| match &br.associated_value {
+        Some(body_range::AssociatedValue::MentionAci(aci)) => {
+            aci.eq_ignore_ascii_case(&own_aci.to_string())
+        }
+        Some(body_range::AssociatedValue::MentionAciBinary(bytes)) => bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            .eq_ignore_ascii_case(own_aci_hex_no_dashes),
+        _ => false,
+    })
+}
+
+/// The readable text a Signal poll becomes for the agent. Signal Desktop
+/// draws a poll card; the agent only ever sees text, so the question, the
+/// numbered options and a trailer naming the poll id (what a vote or a
+/// terminate has to quote as `target`) and whether more than one answer is
+/// allowed are laid out here. Numbering starts at 1 for people while the
+/// option indexes on the wire (and in `VotePoll.options`) stay 0-based.
+fn poll_create_text(question: &str, options: &[String], ts_ms: u64, allow_multiple: bool) -> String {
+    let mut out = format!("[Poll] {question}");
+    for (i, opt) in options.iter().enumerate() {
+        out.push_str(&format!("\n{}. {opt}", i + 1));
+    }
+    out.push_str(&format!(
+        "\n(poll id: {ts_ms}; allow_multiple: {allow_multiple})"
+    ));
+    out
+}
+
+/// The sender's display name for an inbound: the synced contact's name when
+/// presage has one, else the profile name unlocked by the sender's profile
+/// key (typical for other members of a group, who were never synced as
+/// contacts). `None` when neither is known.
+async fn sender_display_name(
+    manager: &ManagerHandle,
+    sender: &ServiceId,
+    profile_key: Option<&[u8]>,
+) -> Option<String> {
+    match manager.store().contact_by_id(sender).await {
+        Ok(Some(c)) if !c.name.trim().is_empty() => Some(c.name),
+        // Not a synced contact: the message carries the sender's profile
+        // key, which unlocks the name they set on their profile.
+        _ => match profile_key.and_then(|k| <[u8; 32]>::try_from(k).ok()) {
+            Some(k) => {
+                let mut mgr = manager.clone();
+                profile_name(&mut mgr, sender.raw_uuid(), ProfileKey::create(k)).await
+            }
+            None => None,
+        },
+    }
+}
+
 pub fn daemon_main() -> anyhow::Result<()> {
     messaging_log::init("signal", &socket_path());
 
@@ -300,6 +378,9 @@ async fn run() -> anyhow::Result<()> {
     // when registration finishes.
     let (push_tx, _) = broadcast::channel::<DaemonPush>(256);
     let author_cache = new_author_cache();
+    // Per-poll vote sequence numbers for outgoing poll votes. See
+    // `PollVoteCounts`.
+    let poll_counts = new_poll_vote_counts();
     // Replay buffer for the pushes that go nowhere while no client is
     // connected (agent restart). Shared by the receive loops and every
     // client connection. See `Backlog`.
@@ -375,11 +456,14 @@ async fn run() -> anyhow::Result<()> {
         let state = state.clone();
         let push_tx = push_tx.clone();
         let cache = author_cache.clone();
+        let poll_counts = poll_counts.clone();
         let backlog = backlog.clone();
         let outbound = outbound.clone();
         let queue = queue.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = handle_client(sock, state, push_tx, cache, backlog, outbound, queue).await {
+            if let Err(e) =
+                handle_client(sock, state, push_tx, cache, poll_counts, backlog, outbound, queue).await
+            {
                 tracing::warn!(error = %e, "client task ended with error");
             }
         });
@@ -537,6 +621,139 @@ async fn run_receive_loop(
                     continue;
                 }
 
+                // Poll create: a DataMessage whose `poll_create` is populated
+                // is a poll, not a message with text. The agent has no poll
+                // card of its own, so the poll is rendered as readable text
+                // (question, numbered options, and the trailing line naming
+                // the poll id to vote on) and sent down the normal Inbound
+                // path. That keeps history, paging and the turn trigger the
+                // same as any other inbound, and an @-mention inside the
+                // question still marks the message `mentioned`.
+                if let Some(poll) = &dm.poll_create {
+                    // Our own polls come back on the sync stream, created
+                    // from another of our devices; skip them like own
+                    // reactions and deletes so a poll is not announced twice
+                    // and never triggers a turn on ourselves.
+                    if content.metadata.sender.raw_uuid() == own_aci {
+                        tracing::info!(
+                            sender = %sender,
+                            question = ?poll.question,
+                            own_aci = %own_aci,
+                            "signal receive_loop: own poll create echoed back by the sync stream; skipped"
+                        );
+                        continue;
+                    }
+                    let chat = inbound_chat_id(dm.group_v2.as_ref(), &sender);
+                    let question = poll.question.clone().unwrap_or_default();
+                    let options = poll.options.clone();
+                    // Signal defaults allow_multiple to true when the field
+                    // is absent (a single-choice poll sets it false).
+                    let allow_multiple = poll.allow_multiple.unwrap_or(true);
+                    let text = poll_create_text(&question, &options, ts_ms, allow_multiple);
+                    let message_id = ts_ms.to_string();
+                    let mentioned = if dm.group_v2.is_some() {
+                        body_mentions_us(dm, &own_aci, &own_aci_hex_no_dashes)
+                    } else {
+                        // DM: implicit mention, same as a plain DM.
+                        true
+                    };
+                    // Stash the poll's author so a later VotePoll from the
+                    // caller can resolve target_author without it having to
+                    // remember who created the poll.
+                    author_cache
+                        .borrow_mut()
+                        .put((chat.clone(), message_id.clone()), sender.clone());
+                    let sender_name =
+                        sender_display_name(&manager, &content.metadata.sender, dm.profile_key.as_deref())
+                            .await;
+                    let push = ChatPush::Inbound {
+                        chat: chat.clone(),
+                        sender: sender.clone(),
+                        sender_name,
+                        text,
+                        attachments: Vec::new(),
+                        reply_to: None,
+                        pub_ts_ms: ts_ms,
+                        message_id: message_id.clone(),
+                        mentioned,
+                        mentions: Vec::new(),
+                        from_me: false,
+                        backlog: false,
+                    };
+                    // Recorded before the broadcast so a client connecting
+                    // mid-emit still sees the poll on replay.
+                    backlog_record(&backlog, &push);
+                    tracing::info!(
+                        chat = %chat,
+                        sender = %sender,
+                        message_id = %message_id,
+                        mentioned,
+                        "signal receive_loop: poll create rendered as ChatPush::Inbound"
+                    );
+                    let _ = push_tx.send(DaemonPush::Chat(push));
+                    continue;
+                }
+
+                // Poll vote: a DataMessage whose `poll_vote` is populated is
+                // a vote (or change, or clear) on an earlier poll. It is
+                // context, never a turn: emit ChatPush::PollVote and skip the
+                // Inbound path so a vote does not land in history as an
+                // empty-bodied message. An empty `option_indexes` is a cleared
+                // vote, and the agent reads it as such.
+                if let Some(vote) = &dm.poll_vote {
+                    if content.metadata.sender.raw_uuid() == own_aci {
+                        tracing::info!(
+                            sender = %sender,
+                            target = ?vote.target_sent_timestamp,
+                            own_aci = %own_aci,
+                            "signal receive_loop: own poll vote echoed back by the sync stream; skipped"
+                        );
+                        continue;
+                    }
+                    let chat = inbound_chat_id(dm.group_v2.as_ref(), &sender);
+                    let target = vote.target_sent_timestamp.unwrap_or_default().to_string();
+                    let options = vote.option_indexes.clone();
+                    tracing::info!(
+                        chat = %chat,
+                        sender = %sender,
+                        target = %target,
+                        options = ?options,
+                        "signal receive_loop: emitting ChatPush::PollVote"
+                    );
+                    let _ = push_tx.send(DaemonPush::Chat(ChatPush::PollVote {
+                        chat,
+                        sender,
+                        target,
+                        options,
+                        pub_ts_ms: ts_ms,
+                    }));
+                    continue;
+                }
+
+                // Poll terminate: a DataMessage whose `poll_terminate` is
+                // populated ends a poll. Nothing to push yet (the agent only
+                // needs the log line), but it must not fall through to the
+                // text path and land in history as a phantom empty inbound.
+                if let Some(terminate) = &dm.poll_terminate {
+                    if content.metadata.sender.raw_uuid() == own_aci {
+                        tracing::info!(
+                            sender = %sender,
+                            target = ?terminate.target_sent_timestamp,
+                            own_aci = %own_aci,
+                            "signal receive_loop: own poll terminate echoed back by the sync stream; skipped"
+                        );
+                        continue;
+                    }
+                    let chat = inbound_chat_id(dm.group_v2.as_ref(), &sender);
+                    tracing::info!(
+                        chat = %chat,
+                        sender = %sender,
+                        target = ?terminate.target_sent_timestamp,
+                        "signal receive_loop: poll terminated"
+                    );
+                    continue;
+                }
+
                 let text = dm.body.clone().unwrap_or_default();
                 let message_id = ts_ms.to_string();
 
@@ -662,23 +879,9 @@ async fn run_receive_loop(
                 // haven't synced yet (e.g. first-contact strangers),
                 // which the agent-side `contacts` table already
                 // tolerates (ingest_push only fills when non-empty).
-                let sender_name = match manager
-                    .store()
-                    .contact_by_id(&content.metadata.sender)
-                    .await
-                {
-                    Ok(Some(c)) if !c.name.trim().is_empty() => Some(c.name),
-                    // Not a synced contact (typical for other members of a
-                    // group): the message carries the sender's profile key,
-                    // which unlocks the name they set on their profile.
-                    _ => match dm.profile_key.as_deref().and_then(|k| <[u8; 32]>::try_from(k).ok()) {
-                        Some(k) => {
-                            let mut mgr = manager.clone();
-                            profile_name(&mut mgr, content.metadata.sender.raw_uuid(), ProfileKey::create(k)).await
-                        }
-                        None => None,
-                    },
-                };
+                let sender_name =
+                    sender_display_name(&manager, &content.metadata.sender, dm.profile_key.as_deref())
+                        .await;
                 // Mention spans. Signal leaves a single U+FFFC placeholder in
                 // `body` per mention and describes it in `body_ranges`
                 // (UTF-16 offsets); hand the agent char-offset spans keyed by
@@ -820,6 +1023,7 @@ async fn handle_client(
     state: StateHandle,
     push_tx: broadcast::Sender<DaemonPush>,
     author_cache: AuthorCache,
+    poll_counts: PollVoteCounts,
     backlog: Backlog,
     outbound: OutboundCache,
     queue: messaging_queue::SendQueue,
@@ -922,17 +1126,20 @@ async fn handle_client(
         // dropped websocket being retried) must not hold up the requests
         // behind it, or they all time out on the client. Replies carry the
         // request id, so they may go out in any order.
-        let (state, push_tx, author_cache, write_tx, backlog, outbound, queue) = (
+        let (state, push_tx, author_cache, poll_counts, write_tx, backlog, outbound, queue) = (
             state.clone(),
             push_tx.clone(),
             author_cache.clone(),
+            poll_counts.clone(),
             write_tx.clone(),
             backlog.clone(),
             outbound.clone(),
             queue.clone(),
         );
         tokio::task::spawn_local(async move {
-            let mut reply = dispatch(payload, state, push_tx, author_cache, backlog, outbound, queue).await;
+            let mut reply =
+                dispatch(payload, state, push_tx, author_cache, poll_counts, backlog, outbound, queue)
+                    .await;
             reply.id = id;
             match messaging_protocol::encode_frame(&reply) {
                 Ok(bytes) => {
@@ -950,6 +1157,7 @@ async fn dispatch(
     state: StateHandle,
     push_tx: broadcast::Sender<DaemonPush>,
     author_cache: AuthorCache,
+    poll_counts: PollVoteCounts,
     backlog: Backlog,
     outbound: OutboundCache,
     queue: messaging_queue::SendQueue,
@@ -1104,6 +1312,101 @@ async fn dispatch(
             Some(mgr) => submit_captcha_impl(mgr, token, captcha).await,
             None => reply_err("submit_captcha: signal manager not registered"),
         },
+        Request::CreatePoll { chat, question, options, allow_multiple } => match current_manager(&state) {
+            Some(mgr) => {
+                let outbound = outbound.clone();
+                let key = chat.clone();
+                queue
+                    .send(&key, move || {
+                        let (mgr, chat, question, options, outbound) = (
+                            mgr.clone(),
+                            chat.clone(),
+                            question.clone(),
+                            options.clone(),
+                            outbound.clone(),
+                        );
+                        async move {
+                            create_poll_impl(mgr, chat, question, options, allow_multiple, &outbound)
+                                .await
+                        }
+                    })
+                    .await
+            }
+            None => reply_err("create_poll: signal manager not registered"),
+        },
+        Request::VotePoll { chat, target, target_author, options, vote_count } => {
+            match current_manager(&state) {
+                Some(mgr) => {
+                    // The poll is keyed on its author's ACI, the same shape
+                    // SendReaction uses. A caller that does not name the
+                    // author gets it from the inbound cache (filled when the
+                    // poll create arrived); a DM falls back to the chat ACI
+                    // inside the impl.
+                    let resolved_author = target_author.or_else(|| {
+                        author_cache
+                            .borrow_mut()
+                            .get(&(chat.clone(), target.clone()))
+                            .cloned()
+                    });
+                    let counts = poll_counts.clone();
+                    let outbound = outbound.clone();
+                    let key = chat.clone();
+                    queue
+                        .send(&key, move || {
+                            let (mgr, chat, target, resolved_author, options, counts, outbound) = (
+                                mgr.clone(),
+                                chat.clone(),
+                                target.clone(),
+                                resolved_author.clone(),
+                                options.clone(),
+                                counts.clone(),
+                                outbound.clone(),
+                            );
+                            async move {
+                                vote_poll_impl(
+                                    mgr,
+                                    chat,
+                                    target,
+                                    resolved_author,
+                                    options,
+                                    vote_count,
+                                    &counts,
+                                    &outbound,
+                                )
+                                .await
+                            }
+                        })
+                        .await
+                }
+                None => reply_err("vote_poll: signal manager not registered"),
+            }
+        }
+        Request::TerminatePoll { chat, target, target_author } => {
+            // Signal's PollTerminate names the poll by its timestamp only, so
+            // no target_author is needed (the field stays on the request for
+            // backends that key differently).
+            let _ = target_author;
+            match current_manager(&state) {
+                Some(mgr) => {
+                    let outbound = outbound.clone();
+                    let key = chat.clone();
+                    queue
+                        .send(&key, move || {
+                            let (mgr, chat, target, outbound) = (
+                                mgr.clone(),
+                                chat.clone(),
+                                target.clone(),
+                                outbound.clone(),
+                            );
+                            async move {
+                                terminate_poll_impl(mgr, chat, target, &outbound).await
+                            }
+                        })
+                        .await
+                }
+                None => reply_err("terminate_poll: signal manager not registered"),
+            }
+        }
     }
 }
 
@@ -1606,6 +1909,194 @@ async fn send_reaction_impl(
         Ok(_) => reply_ok(serde_json::json!({ "message_id": ts_ms.to_string() })),
         Err(e) => reply_err(e),
     }
+}
+
+/// Signal's own poll limits (signal-cli's `SendPollCreateCommand` checks the
+/// same): the question is required and at most 200 characters, a poll has 2
+/// to 10 options and each option is non-empty and at most 100 characters. The
+/// receiving clients enforce these too, so a poll outside them is refused here
+/// rather than sent and silently dropped at the other end.
+const POLL_QUESTION_MAX_CHARS: usize = 200;
+const POLL_OPTION_MAX_CHARS: usize = 100;
+const POLL_OPTIONS_MIN: usize = 2;
+const POLL_OPTIONS_MAX: usize = 10;
+
+/// Check a poll create against Signal's limits. Returns the user-facing error
+/// text on the first problem found.
+fn validate_poll(question: &str, options: &[String]) -> Result<(), String> {
+    if question.trim().is_empty() {
+        return Err("create_poll: question must not be blank".to_string());
+    }
+    if question.trim().chars().count() > POLL_QUESTION_MAX_CHARS {
+        return Err(format!(
+            "create_poll: question is {} characters; Signal allows at most {POLL_QUESTION_MAX_CHARS}",
+            question.trim().chars().count()
+        ));
+    }
+    if options.len() < POLL_OPTIONS_MIN || options.len() > POLL_OPTIONS_MAX {
+        return Err(format!(
+            "create_poll: {} options; Signal allows {POLL_OPTIONS_MIN} to {POLL_OPTIONS_MAX}",
+            options.len()
+        ));
+    }
+    for (i, opt) in options.iter().enumerate() {
+        if opt.trim().is_empty() {
+            return Err(format!("create_poll: option {} is empty", i + 1));
+        }
+        if opt.trim().chars().count() > POLL_OPTION_MAX_CHARS {
+            return Err(format!(
+                "create_poll: option {} is {} characters; Signal allows at most {POLL_OPTION_MAX_CHARS}",
+                i + 1,
+                opt.trim().chars().count()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `Request::CreatePoll`: a poll is a DataMessage with `poll_create` set and
+/// no body. The reply carries the sent timestamp, which is the poll's message
+/// id: the string a later VotePoll/TerminatePoll names as `target`.
+async fn create_poll_impl(
+    manager: ManagerHandle,
+    chat: String,
+    question: String,
+    options: Vec<String>,
+    allow_multiple: bool,
+    outbound: &OutboundCache,
+) -> Reply {
+    if let Err(e) = validate_poll(&question, &options) {
+        return reply_err(e);
+    }
+    use presage::libsignal_service::proto::data_message::PollCreate;
+    let dm = DataMessage {
+        poll_create: Some(PollCreate {
+            question: Some(question.trim().to_string()),
+            allow_multiple: Some(allow_multiple),
+            options: options.iter().map(|o| o.trim().to_string()).collect(),
+        }),
+        ..Default::default()
+    };
+    send_data_message(manager, chat, dm, outbound).await
+}
+
+/// The largest 0-based option index a vote may name: Signal polls have at
+/// most ten options, so the indexes run 0 to 9.
+const POLL_MAX_OPTION_INDEX: u32 = 9;
+
+/// Check and dedupe vote option indexes. 0-based, each at most 9, duplicates
+/// dropped (a repeated index is the same answer twice), and an empty list is
+/// valid: it clears the voter's vote.
+fn poll_vote_indexes(options: Vec<u32>) -> Result<Vec<u32>, String> {
+    let mut out: Vec<u32> = Vec::with_capacity(options.len());
+    for idx in options {
+        if idx > POLL_MAX_OPTION_INDEX {
+            return Err(format!(
+                "vote_poll: option index {idx} is out of range (a Signal poll has at most {} options, indexed 0 to {POLL_MAX_OPTION_INDEX})",
+                POLL_MAX_OPTION_INDEX + 1
+            ));
+        }
+        if !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    Ok(out)
+}
+
+/// The next vote sequence number for a poll, given what the counter holds.
+/// Starts at 1 for a poll nobody has voted on yet.
+fn next_vote_count(counts: &PollVoteCounts, key: &(String, String)) -> u32 {
+    counts.borrow().peek(key).copied().unwrap_or(0) + 1
+}
+
+/// `Request::VotePoll`: a DataMessage with `poll_vote` set and no body.
+/// `target` is the poll's message id (its sender timestamp millis). Signal's
+/// PollVote keys a poll by its author's ACI plus that timestamp, the same
+/// shape SendReaction uses: in a DM the author is the chat, in a group it
+/// comes from the caller or the inbound cache.
+async fn vote_poll_impl(
+    manager: ManagerHandle,
+    chat: String,
+    target: String,
+    target_author: Option<String>,
+    options: Vec<u32>,
+    vote_count: Option<u32>,
+    counts: &PollVoteCounts,
+    outbound: &OutboundCache,
+) -> Reply {
+    let group_key = parse_group_master_key(&chat);
+    let author_str = match (&target_author, &group_key) {
+        (Some(a), _) => a.as_str(),
+        (None, None) => chat.as_str(),
+        (None, Some(_)) => {
+            return reply_err(
+                "vote_poll: target_author required for group polls not seen since daemon start",
+            );
+        }
+    };
+    let author_uuid = match Uuid::parse_str(author_str) {
+        Ok(u) => u,
+        Err(e) => return reply_err(format!("vote_poll: target_author must be an ACI UUID: {e}")),
+    };
+    let target_ts: u64 = match target.parse() {
+        Ok(t) => t,
+        Err(e) => {
+            return reply_err(format!("vote_poll: target must be a poll message timestamp (u64): {e}"));
+        }
+    };
+    let indexes = match poll_vote_indexes(options) {
+        Ok(i) => i,
+        Err(e) => return reply_err(e),
+    };
+    let counter_key = (chat.clone(), target.clone());
+    let next = next_vote_count(counts, &counter_key);
+    // The caller may name the sequence number explicitly; otherwise it is
+    // the counter's next value. Either way the counter records what was sent
+    // so the following vote continues from it.
+    let count = vote_count.unwrap_or(next);
+    use presage::libsignal_service::proto::data_message::PollVote;
+    let dm = DataMessage {
+        poll_vote: Some(PollVote {
+            target_author_aci_binary: Some(author_uuid.as_bytes().to_vec()),
+            target_sent_timestamp: Some(target_ts),
+            option_indexes: indexes,
+            vote_count: Some(count),
+        }),
+        ..Default::default()
+    };
+    let reply = send_data_message(manager, chat, dm, outbound).await;
+    // Only a vote that actually went out advances the counter: a refused
+    // or failed send did not consume a sequence number.
+    if reply.ok == Some(true) {
+        counts.borrow_mut().put(counter_key, count);
+    }
+    reply
+}
+
+/// `Request::TerminatePoll`: a DataMessage with `poll_terminate` set and no
+/// body, naming the poll only by its timestamp. No author is needed.
+async fn terminate_poll_impl(
+    manager: ManagerHandle,
+    chat: String,
+    target: String,
+    outbound: &OutboundCache,
+) -> Reply {
+    let target_ts: u64 = match target.parse() {
+        Ok(t) => t,
+        Err(e) => {
+            return reply_err(format!(
+                "terminate_poll: target must be a poll message timestamp (u64): {e}"
+            ));
+        }
+    };
+    use presage::libsignal_service::proto::data_message::PollTerminate;
+    let dm = DataMessage {
+        poll_terminate: Some(PollTerminate {
+            target_sent_timestamp: Some(target_ts),
+        }),
+        ..Default::default()
+    };
+    send_data_message(manager, chat, dm, outbound).await
 }
 
 /// Decode a 64-char hex group id into the 32-byte group master key.
@@ -2335,6 +2826,90 @@ mod quote_tests {
         assert!(signal_quote(Some(""), DM, &c).is_none());
         // a non-numeric id is not a Signal timestamp
         assert!(signal_quote(Some("abc"), DM, &c).is_none());
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+
+    fn opts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_poll_reads_as_question_numbered_options_and_a_trailer() {
+        let text = poll_create_text(
+            "Pizza tonight?",
+            &opts(&["pepperoni", "margherita"]),
+            1_792_000_000_000,
+            true,
+        );
+        assert_eq!(
+            text,
+            "[Poll] Pizza tonight?\n1. pepperoni\n2. margherita\n\
+             (poll id: 1792000000000; allow_multiple: true)"
+        );
+    }
+
+    #[test]
+    fn a_single_choice_poll_says_so() {
+        let text = poll_create_text("Day?", &opts(&["mon", "tue", "wed"]), 42, false);
+        assert!(text.ends_with("\n(poll id: 42; allow_multiple: false)"));
+        // ten options still number from 1
+        let ten: Vec<String> = (1..=10).map(|n| format!("opt {n}")).collect();
+        let text = poll_create_text("q", &ten, 7, true);
+        assert!(text.contains("\n10. opt 10\n(poll id: 7;"));
+        assert!(text.starts_with("[Poll] q\n1. opt 1\n"));
+    }
+
+    #[test]
+    fn poll_create_accepts_what_signal_accepts() {
+        assert!(validate_poll("Which?", &opts(&["a", "b"])).is_ok());
+        // the bounds themselves are allowed
+        let long_q = "q".repeat(POLL_QUESTION_MAX_CHARS);
+        let long_opt = "o".repeat(POLL_OPTION_MAX_CHARS);
+        // 10 options, each at the limit
+        let ten = vec![long_opt; POLL_OPTIONS_MAX];
+        assert!(validate_poll(&long_q, &ten).is_ok());
+        // characters, not bytes: 200 multi-byte chars still fit
+        assert!(validate_poll(&"é".repeat(POLL_QUESTION_MAX_CHARS), &opts(&["a", "b"])).is_ok());
+    }
+
+    #[test]
+    fn poll_create_refuses_what_signal_refuses() {
+        assert!(validate_poll("   ", &opts(&["a", "b"])).is_err(), "blank question");
+        assert!(
+            validate_poll(&"q".repeat(POLL_QUESTION_MAX_CHARS + 1), &opts(&["a", "b"])).is_err(),
+            "question past the limit"
+        );
+        assert!(validate_poll("q", &opts(&["only"])).is_err(), "fewer than 2 options");
+        let eleven: Vec<String> = (0..11).map(|n| format!("opt {n}")).collect();
+        assert!(validate_poll("q", &eleven).is_err(), "more than 10 options");
+        assert!(validate_poll("q", &opts(&["a", "  "])).is_err(), "empty option");
+        let long_opt = "o".repeat(POLL_OPTION_MAX_CHARS + 1);
+        assert!(validate_poll("q", &vec!["a".to_string(), long_opt]).is_err(), "option past the limit");
+    }
+
+    #[test]
+    fn vote_indexes_are_range_checked_and_deduped() {
+        assert_eq!(poll_vote_indexes(vec![]).unwrap(), Vec::<u32>::new(), "empty clears the vote");
+        assert_eq!(poll_vote_indexes(vec![0, 2, 0, 9]).unwrap(), vec![0, 2, 9]);
+        let err = poll_vote_indexes(vec![10]).unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        assert!(poll_vote_indexes(vec![0, 100]).is_err());
+    }
+
+    #[test]
+    fn the_vote_counter_starts_at_one_and_moves_only_on_success() {
+        let counts = new_poll_vote_counts();
+        let key = ("chat".to_string(), "1792000000000".to_string());
+        assert_eq!(next_vote_count(&counts, &key), 1, "first vote is 1");
+        counts.borrow_mut().put(key.clone(), 3);
+        assert_eq!(next_vote_count(&counts, &key), 4);
+        // another poll has its own sequence
+        let other = ("chat".to_string(), "1792000000001".to_string());
+        assert_eq!(next_vote_count(&counts, &other), 1);
     }
 }
 
