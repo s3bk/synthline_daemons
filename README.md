@@ -64,6 +64,19 @@ with sd.Client("/path/to/daemon.sock", timeout=30.0) as client:
   placeholders and returns `(text, spans)` for `send_text(mention_spans=...)`.
 - Module constants: `PROTOCOL_VERSION`, `MENTION_PLACEHOLDER`.
 
+## Examples
+
+`crates/messaging_python/examples/` has a sync and an async echo bot. Each
+connects to the daemon sockets given on the command line (for example the
+Signal and Telegram daemons), pings each backend, and echoes every live
+inbound text message back to its chat:
+
+    python3 crates/messaging_python/examples/echo_sync.py /path/to/signal.sock /path/to/telegram.sock
+    python3 crates/messaging_python/examples/echo_async.py /path/to/signal.sock /path/to/telegram.sock
+
+`echo_sync.py` uses the blocking `Client` with one thread per backend;
+`echo_async.py` uses `AsyncClient` with one asyncio task per backend.
+
 ## Signal forks
 
 The Signal stack is built from two forks, both rebased on upstream:
